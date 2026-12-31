@@ -1,0 +1,17 @@
+# Supply-chain settings, the same as in sealambda/fama.
+
+# Never install a version younger than 7 days, as the Renovate preset github>sealambda/.github does.
+# For an emergency CVE fix, add `minimumReleaseAgeExclude: ["pkg@x.y.z"]` with the advisory ID.
+minimumReleaseAge: 10080
+# Refuse a release whose provenance evidence is weaker than that of the release before it, unless it
+# is over a year old and so predates npm provenance.
+trustPolicy: no-downgrade
+trustPolicyIgnoreAfter: 525600
+# Transitive dependencies come from the registry only, never from a git or tarball URL.
+blockExoticSubdeps: true
+# Fail on an unreviewed install script instead of skipping it silently.
+strictDepBuilds: true
+# Both scripts only prepare a platform binary that the optional packages already provide.
+allowBuilds:
+  esbuild: false
+  workerd: false

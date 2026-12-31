@@ -1,0 +1,103 @@
+import type { KeyStatus, Verdict, VerificationResult } from './verify/types.ts'
+
+/** The JSON contract of `/api/*`, shared by the Worker and the inspector page. */
+
+export const ALLOWED_CHAOS_STATUSES = [200, 202, 204, 400, 401, 429, 500, 503] as const
+
+export type AllowedChaosStatus = (typeof ALLOWED_CHAOS_STATUSES)[number]
+
+export interface FacilityConfig {
+  bin_id: string
+  chaos_status: AllowedChaosStatus
+  response_delay_ms: number
+  strict_reject: boolean
+  max_events: number
+  retention_days: number
+  created_at: number
+  updated_at: number
+}
+
+export interface RetryChainAttempt {
+  event_id: string
+  seq: number
+  attempt_number: number
+  received_at: number
+  backoff_delta_ms: number | null
+  webhook_timestamp: string | null
+  stale_timestamp_reused: boolean
+  response_status: number
+  verdict: Verdict
+}
+
+export interface RetryChainSummary {
+  webhook_id: string
+  total_attempts: number
+  first_received_at: number
+  latest_received_at: number
+  has_stale_timestamp_reuse: boolean
+  attempts: RetryChainAttempt[]
+}
+
+export interface EventSummary {
+  seq: number
+  event_id: string
+  received_at: number
+  http_method: string
+  body_bytes: number
+  response_status: number
+  webhook_id: string | null
+  webhook_timestamp: string | null
+  sig_status: Verdict
+  rotation_state: VerificationResult['rotationState']
+  arrival_skew_seconds: number | null
+  hint_count: number
+  enc_mode: string
+  retry: {
+    attempt_number: number
+    total_attempts: number
+    backoff_delta_ms: number | null
+    stale_timestamp_reused: boolean
+  } | null
+}
+
+export interface EventDetail {
+  seq: number
+  event_id: string
+  received_at: number
+  http_method: string
+  body_bytes: number
+  response_status: number
+  webhook_id: string | null
+  webhook_timestamp: string | null
+  sig_status: Verdict
+  enc_mode: string
+  ephemeral_pub_b64: string | null
+  iv_b64: string | null
+  headers: [string, string][]
+  raw_body_b64: string
+  raw_body_utf8: string
+  is_valid_utf8: boolean
+  verification: VerificationResult
+  retry_chain: RetryChainSummary | null
+}
+
+export interface ListEventsResponse {
+  bin_id: string
+  events: EventSummary[]
+  retry_chains: RetryChainSummary[]
+  latest_seq: number
+}
+
+export interface FacilityConfigResponse extends FacilityConfig {
+  configured_keys: { id: string; status: KeyStatus }[]
+}
+
+export type AuthMethod = 'bearer' | 'cf_access' | 'none'
+
+export interface AuthStatus {
+  bin_id: string
+  authorized: boolean
+  auth_method: AuthMethod
+  cf_access_enabled: boolean
+  read_token_configured: boolean
+}

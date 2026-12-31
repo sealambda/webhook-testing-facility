@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "webhook-testing-facility",
+  "main": "./src/index.ts",
+  "compatibility_date": "2026-12-17",
+  "upload_source_maps": true,
+  // An invocation log holds the request URL and headers, so it would store the ingest token of
+  // `/in/:ingestToken` and the webhook signatures. Cloudflare turns logs on for a new Worker, so
+  // this turns them off explicitly. `wrangler tail` still shows live errors.
+  "observability": {
+    "enabled": false
+  },
+  "build": {
+    "command": "pnpm run build",
+    "watch_dir": ["src", "web"]
+  },
+  "assets": {
+    "directory": "./dist/web",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/in/*", "/api/*", "/health"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "FACILITY_DO", "class_name": "FacilityDO" }]
+  },
+  "exports": {
+    "FacilityDO": { "type": "durable-object", "storage": "sqlite" }
+  }
+  // The secrets and the optional variables are declared in src/env.d.ts and explained in README.md.
+  // They are not listed in `secrets.required`, because the first deployment would then fail: the
+  // Worker answers 503 until INGEST_TOKEN is set, and FACILITIES_JSON can replace all of them.
+}

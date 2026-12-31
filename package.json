@@ -1,0 +1,52 @@
+{
+  "name": "webhook-testing-facility",
+  "version": "1.0.0",
+  "description": "Self-hosted Standard Webhooks testing and diagnostic receiver on Cloudflare Workers + SQLite Durable Objects.",
+  "license": "Apache-2.0",
+  "author": "Sealambda <hello@sealambda.com> (https://sealambda.com)",
+  "private": false,
+  "type": "module",
+  "packageManager": "pnpm@12.9.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "node scripts/build-web.ts",
+    "deploy": "wrangler deploy",
+    "cf-typegen": "wrangler types --env-file /dev/null",
+    "typecheck": "pnpm run cf-typegen && tsc && tsc -p tsconfig.web.json && tsc -p tsconfig.node.json",
+    "lint": "biome check --error-on-warnings .",
+    "format": "biome check --write .",
+    "knip": "knip",
+    "test": "pnpm run build && vitest run",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run knip && pnpm run test"
+  },
+  "cloudflare": {
+    "bindings": {
+      "INGEST_TOKEN": {
+        "description": "Secret path segment of the ingest URL. Generate it with `openssl rand -hex 32`."
+      },
+      "READ_TOKEN": {
+        "description": "Bearer token for the inspector and `/api/*`. Generate a different value with `openssl rand -hex 32`."
+      },
+      "SIGNING_SECRETS": {
+        "description": "The `whsec_...` secrets of your sender, separated by commas. The first is active, the others are retiring."
+      }
+    }
+  },
+  "dependencies": {
+    "hono": "^5.0.5"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "knip": "^6.58.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

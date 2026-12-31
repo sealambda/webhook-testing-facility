@@ -1,0 +1,298 @@
+import { type Context, Hono } from 'hono'
+import { createMiddleware } from 'hono/factory'
+import { methodNotAllowed } from 'hono/method-not-allowed'
+import type { AuthMethod, AuthStatus, FacilityConfig, FacilityConfigResponse } from './api.ts'
+import {
+  DEFAULT_BIN_ID,
+  type FacilityCredentials,
+  getEnvDefaults,
+  isValidBinId,
+  resolveFacilityCredentials,
+} from './config.ts'
+import { generateEventId, timingSafeEqualString } from './crypto-utils.ts'
+import { ConfigValidationError, FacilityDO, validateConfigPatch } from './facility-do.ts'
+import { concatBytes } from './verify/base64.ts'
+import { verifyWebhook } from './verify/engine.ts'
+import type { Verdict } from './verify/types.ts'
+
+export { FacilityDO }
+
+type AppEnv = {
+  Bindings: Cloudflare.Env
+  Variables: { creds: FacilityCredentials }
+}
+
+const VALID_VERDICTS = new Set<string>([
+  'VALID',
+  'VALID_WITH_WARNINGS',
+  'INVALID',
+  'UNVERIFIED_NO_KEYS',
+] satisfies Verdict[])
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store',
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      ...headers,
+    },
+  })
+}
+
+function errorResponse(
+  status: number,
+  error: string,
+  message: string,
+  headers?: Record<string, string>,
+): Response {
+  return jsonResponse({ error, message }, status, headers)
+}
+
+function getFacilityStub(c: Context<AppEnv>): DurableObjectStub<FacilityDO> {
+  return c.env.FACILITY_DO.getByName(c.var.creds.binId)
+}
+
+function withKeyMetadata(
+  config: FacilityConfig,
+  creds: FacilityCredentials,
+): FacilityConfigResponse {
+  // Only the id and the status of a key, never its `whsec_` secret.
+  return { ...config, configured_keys: creds.keys.map(({ id, status }) => ({ id, status })) }
+}
+
+async function readAuthMethod(c: Context<AppEnv>): Promise<AuthMethod> {
+  const bearer = /^Bearer\s+(\S+)$/i.exec(c.req.header('Authorization')?.trim() ?? '')?.[1]
+  if (bearer !== undefined && (await timingSafeEqualString(bearer, c.var.creds.readToken))) {
+    return 'bearer'
+  }
+  if (
+    getEnvDefaults(c.env).allowCfAccessAuth &&
+    c.req.header('Cf-Access-Authenticated-User-Email')
+  ) {
+    return 'cf_access'
+  }
+  return 'none'
+}
+
+/** Resolves the facility of the path: `:binId`, or the default one for a path without it. */
+const resolveFacility = createMiddleware<AppEnv>(async (c, next) => {
+  const binId = c.req.param('binId') ?? DEFAULT_BIN_ID
+  if (!isValidBinId(binId)) {
+    return errorResponse(400, 'INVALID_BIN_ID', 'Invalid facility bin identifier.')
+  }
+  c.set('creds', resolveFacilityCredentials(c.env, binId))
+  return next()
+})
+
+const requireReadToken = createMiddleware<AppEnv>(async (c, next) => {
+  if ((await readAuthMethod(c)) === 'none') {
+    return errorResponse(401, 'UNAUTHORIZED', 'Missing or invalid Bearer READ_TOKEN.')
+  }
+  return next()
+})
+
+async function readBodyWithCap(request: Request, maxBytes: number): Promise<Uint8Array | null> {
+  if (Number(request.headers.get('Content-Length')) > maxBytes) return null
+  if (!request.body) return new Uint8Array(0)
+
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) return concatBytes(chunks)
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel()
+      return null
+    }
+    chunks.push(value)
+  }
+}
+
+// The body and the headers come from `c.req.raw`: verification needs the exact bytes and the order
+// of the headers, so no Hono body or header helper may touch them.
+async function ingest(c: Context<AppEnv>): Promise<Response> {
+  const { binId, ingestToken, keys } = c.var.creds
+  if (!ingestToken) {
+    return errorResponse(
+      503,
+      'INGEST_TOKEN_NOT_CONFIGURED',
+      'INGEST_TOKEN secret is not configured on this facility.',
+    )
+  }
+  if (!(await timingSafeEqualString(c.req.param('ingestToken') ?? '', ingestToken))) {
+    return errorResponse(401, 'UNAUTHORIZED', 'Invalid ingest token.')
+  }
+
+  const { maxBodyBytes } = getEnvDefaults(c.env)
+  const rawBody = await readBodyWithCap(c.req.raw, maxBodyBytes)
+  if (rawBody === null) {
+    return errorResponse(
+      413,
+      'PAYLOAD_TOO_LARGE',
+      `Request body exceeds the maximum allowed size of ${maxBodyBytes} bytes.`,
+    )
+  }
+
+  const receivedAt = Date.now()
+  const headers = [...c.req.raw.headers]
+  const verification = await verifyWebhook({
+    headers,
+    rawBody,
+    keys,
+    receivedAtMs: receivedAt,
+    nowMs: receivedAt,
+  })
+  const stored = await getFacilityStub(c).ingestEvent({
+    binId,
+    eventId: generateEventId(),
+    receivedAt,
+    httpMethod: c.req.method,
+    headers,
+    rawBody,
+    verification,
+  })
+
+  // The chaos delay runs in the Worker, so the Durable Object stays unblocked.
+  if (stored.response_delay_ms > 0) {
+    await scheduler.wait(stored.response_delay_ms)
+  }
+  if (stored.response_status === 204) {
+    return new Response(null, { status: 204, headers: SECURITY_HEADERS })
+  }
+  return jsonResponse(
+    {
+      received: true,
+      event_id: stored.event_id,
+      seq: stored.seq,
+      verdict: stored.verdict,
+      rotation_state: verification.rotationState,
+    },
+    stored.response_status,
+  )
+}
+
+// Mounted twice, for the default facility and for `:binId`. Every route names its own middleware:
+// a wildcard `use` on the `/api` mount would also run for `/api/facilities/*`, with the credentials
+// of the wrong facility. `/auth/status` is open, because the inspector calls it before the login.
+const facilityApi = new Hono<AppEnv>()
+
+facilityApi.get('/auth/status', resolveFacility, async (c) => {
+  const { binId, readToken } = c.var.creds
+  const method = await readAuthMethod(c)
+  return jsonResponse({
+    bin_id: binId,
+    authorized: method !== 'none',
+    auth_method: method,
+    cf_access_enabled: getEnvDefaults(c.env).allowCfAccessAuth,
+    read_token_configured: readToken.length > 0,
+  } satisfies AuthStatus)
+})
+
+facilityApi.get('/events', resolveFacility, requireReadToken, async (c) => {
+  // An empty parameter counts as absent.
+  const sinceSeq = c.req.query('since_seq') || undefined
+  const limit = c.req.query('limit') || undefined
+  const sigStatus = c.req.query('sig_status') || undefined
+  if (sinceSeq !== undefined && !/^[0-9]+$/.test(sinceSeq)) {
+    return errorResponse(400, 'INVALID_QUERY', 'since_seq must be a non-negative integer.')
+  }
+  if (limit !== undefined && !/^[0-9]+$/.test(limit)) {
+    return errorResponse(400, 'INVALID_QUERY', 'limit must be a positive integer.')
+  }
+  if (sigStatus !== undefined && !VALID_VERDICTS.has(sigStatus)) {
+    return errorResponse(
+      400,
+      'INVALID_QUERY',
+      `sig_status must be one of: ${[...VALID_VERDICTS].join(', ')}.`,
+    )
+  }
+  return jsonResponse(
+    await getFacilityStub(c).listEvents({
+      binId: c.var.creds.binId,
+      sinceSeq: sinceSeq === undefined ? undefined : Number(sinceSeq),
+      limit: limit === undefined ? undefined : Number(limit),
+      webhookId: c.req.query('webhook_id'),
+      sigStatus: sigStatus as Verdict | undefined,
+    }),
+  )
+})
+
+facilityApi.delete('/events', resolveFacility, requireReadToken, async (c) => {
+  const { deleted } = await getFacilityStub(c).clearEvents()
+  return jsonResponse({ bin_id: c.var.creds.binId, deleted })
+})
+
+facilityApi.get('/events/:eventId', resolveFacility, requireReadToken, async (c) => {
+  const eventId = c.req.param('eventId')
+  const detail = await getFacilityStub(c).getEvent(eventId, Date.now())
+  return detail
+    ? jsonResponse(detail)
+    : errorResponse(404, 'EVENT_NOT_FOUND', `Event "${eventId}" was not found.`)
+})
+
+facilityApi.get('/config', resolveFacility, requireReadToken, async (c) => {
+  const { creds } = c.var
+  return jsonResponse(withKeyMetadata(await getFacilityStub(c).getConfig(creds.binId), creds))
+})
+
+facilityApi.patch('/config', resolveFacility, requireReadToken, async (c) => {
+  const { creds } = c.var
+  let body: unknown
+  try {
+    body = await c.req.json()
+  } catch {
+    return errorResponse(400, 'INVALID_JSON', 'Request body must be valid JSON.')
+  }
+  try {
+    const patch = validateConfigPatch(body)
+    const updated = await getFacilityStub(c).updateConfig(patch, creds.binId)
+    return jsonResponse(withKeyMetadata(updated, creds))
+  } catch (err) {
+    if (err instanceof ConfigValidationError) {
+      return errorResponse(400, 'INVALID_CONFIG', err.message)
+    }
+    throw err
+  }
+})
+
+const app = new Hono<AppEnv>()
+
+app.use(
+  methodNotAllowed({
+    app,
+    onMethodNotAllowed: (_c, methods) => {
+      const allow = methods.join(', ')
+      return errorResponse(405, 'METHOD_NOT_ALLOWED', `Allowed methods: ${allow}.`, {
+        Allow: allow,
+      })
+    },
+  }),
+)
+// An unexpected error leaves the Worker, so Cloudflare counts it as an exception and
+// `wrangler tail` shows it. Hono's default handler would answer 500 and hide it from both.
+app.onError((err) => {
+  throw err
+})
+
+app.get('/health', () => jsonResponse({ status: 'ok', service: 'webhook-testing-facility' }))
+app.post('/in/:ingestToken', resolveFacility, ingest)
+app.post('/in/:binId/:ingestToken', resolveFacility, ingest)
+app.route('/api/facilities/:binId', facilityApi)
+app.route('/api', facilityApi)
+
+// The inspector page answers every other path, but never one of the API.
+const notFound = () => errorResponse(404, 'NOT_FOUND', 'Endpoint not found.')
+app.all('/health', notFound)
+app.all('/in/*', notFound)
+app.all('/api/*', notFound)
+app.all('*', (c) => c.env.ASSETS.fetch(c.req.raw))
+
+export default app satisfies ExportedHandler<Cloudflare.Env>

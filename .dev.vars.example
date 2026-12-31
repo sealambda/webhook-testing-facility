@@ -1,0 +1,6 @@
+# Template for .dev.vars, which holds the secrets for `pnpm run dev`. Never commit .dev.vars.
+# The values are empty on purpose: the "Deploy to Cloudflare" setup page reads this file, and a
+# sample value here would become the public token of a real deployment. README.md generates them.
+INGEST_TOKEN=
+READ_TOKEN=
+SIGNING_SECRETS=

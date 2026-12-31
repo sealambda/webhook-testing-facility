@@ -1,0 +1,15 @@
+language js
+
+// An assignment target is a different syntax node from a read or a call, so both forms are listed.
+or {
+  `$_.$sink`,
+  `$_.$sink = $_`,
+  `$_.$sink += $_`
+} where {
+  $sink <: or {
+    `innerHTML`,
+    `outerHTML`,
+    `insertAdjacentHTML`
+  },
+  register_diagnostic(span=$sink, message="Never write HTML in the inspector UI. Use the textContent and DOM builders of web/src/dom.ts.")
+}

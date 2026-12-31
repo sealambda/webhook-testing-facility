@@ -1,0 +1,52 @@
+import { cloudflareTest } from '@cloudflare/vitest-plugin'
+import { defineConfig } from 'vitest/config'
+import {
+  TEST_FACILITIES_JSON,
+  TEST_INGEST_TOKEN,
+  TEST_READ_TOKEN,
+  TEST_SIGNING_SECRETS_JSON,
+} from './test/constants.ts'
+
+/**
+ * Two projects:
+ * - `unit`: the portable verifier and the browser code, next to their source, in Node.
+ * - `workerd`: the Worker and its Durable Object in the Workers runtime, with the real bindings of
+ *   `wrangler.jsonc`.
+ */
+export default defineConfig({
+  test: {
+    projects: [
+      {
+        test: {
+          name: 'unit',
+          include: ['src/verify/**/*.test.ts', 'web/src/**/*.test.ts'],
+        },
+      },
+      {
+        plugins: [
+          cloudflareTest({
+            wrangler: { configPath: './wrangler.jsonc' },
+            miniflare: {
+              // Every variable of src/env.d.ts, because the plugin also loads a local .dev.vars.
+              bindings: {
+                INGEST_TOKEN: TEST_INGEST_TOKEN,
+                READ_TOKEN: TEST_READ_TOKEN,
+                SIGNING_SECRETS: TEST_SIGNING_SECRETS_JSON,
+                FACILITIES_JSON: TEST_FACILITIES_JSON,
+                MAX_BODY_BYTES: '65536',
+                STRICT_REJECT: 'false',
+                DEFAULT_MAX_EVENTS: '1000',
+                DEFAULT_RETENTION_DAYS: '14',
+                ALLOW_CF_ACCESS_AUTH: 'false',
+              },
+            },
+          }),
+        ],
+        test: {
+          name: 'workerd',
+          include: ['test/**/*.test.ts'],
+        },
+      },
+    ],
+  },
+})
