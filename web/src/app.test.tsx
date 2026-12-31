@@ -60,6 +60,7 @@ const config: FacilityConfigResponse = {
  */
 function stubApi({ access = false } = {}) {
   const requests: string[] = []
+  let cleared = false
   const held = new Map<string, Promise<void>>()
   const fetchStub = vi.fn(async (path: string, init: RequestInit) => {
     requests.push(path)
@@ -73,12 +74,14 @@ function stubApi({ access = false } = {}) {
     if (!authorized) return Response.json({ message: 'Unauthorized.' }, { status: 401 })
     if (url.pathname.endsWith('/config')) return Response.json(config)
     if (url.pathname.endsWith('/events')) {
-      return Response.json({ events: [summary('b', 2), summary('a', 1)], retry_chains: [] })
+      if (init.method === 'DELETE') cleared = true
+      const events = cleared ? [] : [summary('b', 2), summary('a', 1)]
+      return Response.json({ events, retry_chains: [] })
     }
     const id = url.pathname.split('/evt_')[1] ?? ''
     await held.get(id)
-    if (id === 'gone') {
-      return Response.json({ message: 'Event "evt_gone" was not found.' }, { status: 404 })
+    if (cleared || id === 'gone') {
+      return Response.json({ message: `Event "evt_${id}" was not found.` }, { status: 404 })
     }
     return Response.json(await detail(id))
   })
@@ -192,6 +195,31 @@ describe('Live Inspector', () => {
     fireEvent.click(screen.getByText('Live Inspector'))
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
     expect(window.location.pathname + window.location.search).toBe(link)
+  })
+
+  it('opens a link after the login, when the recipient has no token yet', async () => {
+    stubApi()
+    const link = '/?bin=alpha&event=evt_a&verdict=INVALID'
+    openApp(link)
+    expect((await screen.findByLabelText<HTMLInputElement>('Facility Bin ID')).value).toBe('alpha')
+    fireEvent.change(input('READ_TOKEN'), { target: { value: TOKEN } })
+    fireEvent.click(screen.getByText('Connect'))
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    expect(window.location.pathname + window.location.search).toBe(link)
+  })
+
+  it('does not show a deleted event again on Back', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    vi.stubGlobal('confirm', () => true)
+    stubApi()
+    openApp('/?event=evt_a')
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    fireEvent.click(screen.getByText('Clear Events'))
+    await screen.findByText('No webhook events captured yet.')
+    expect(window.location.search).toBe('')
+    window.history.back()
+    expect((await screen.findByRole('alert')).textContent).toBe('Event "evt_a" was not found.')
+    expect(shownEvent()).toBeNull()
   })
 
   it('says so when the linked event no longer exists', async () => {

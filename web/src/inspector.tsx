@@ -250,6 +250,7 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
     onSuccess: async () => {
       // First, or the refresh would ask for the event that no longer exists.
       await setSearch({ event: undefined })
+      queryClient.removeQueries({ queryKey: [...facilityKey(bin), 'event'] })
       await queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
     },
   })
