@@ -17,6 +17,7 @@ import {
   MAX_RETENTION_DAYS,
 } from './config.ts'
 import { decodeUtf8, encodeBase64 } from './verify/base64.ts'
+import { findCause } from './verify/cause.ts'
 import { evaluateSkew } from './verify/engine.ts'
 import type { Verdict, VerificationResult } from './verify/types.ts'
 
@@ -55,6 +56,7 @@ export interface ListEventsQuery {
   sinceSeq: number | undefined
   limit: number | undefined
   webhookId: string | undefined
+  webhookIdContains: string | undefined
   sigStatus: Verdict | undefined
 }
 
@@ -447,6 +449,11 @@ export class FacilityDO extends DurableObject {
       conditions.push('webhook_id = ?')
       params.push(query.webhookId)
     }
+    if (query.webhookIdContains) {
+      // Not LIKE: `_` is one of its wildcards, and every `msg_...` id has it.
+      conditions.push('instr(webhook_id, ?) > 0')
+      params.push(query.webhookIdContains)
+    }
     if (query.sigStatus !== undefined) {
       conditions.push('sig_status = ?')
       params.push(query.sigStatus)
@@ -528,6 +535,7 @@ export class FacilityDO extends DurableObject {
         rotation_state: verification.rotationState,
         arrival_skew_seconds: verification.skew.arrivalSkewSeconds,
         hint_count: verification.hints.length,
+        cause: findCause(verification)?.code ?? null,
         enc_mode: row.enc_mode,
         retry:
           chain && attempt

@@ -264,6 +264,32 @@ describe('Webhook Testing Facility — Worker & SQLite FacilityDO integration', 
     expect(chain?.attempts[1]?.backoff_delta_ms).toBeGreaterThanOrEqual(0)
   })
 
+  it('finds a part of a webhook-id, and still matches `webhook_id` exactly', async () => {
+    const bin = 'contains-bin'
+    for (const webhookId of ['msg_1', 'msg_10', 'msgx1']) {
+      await worker.fetch(
+        await createSignedRequest({
+          url: `https://wtf.test/in/${bin}/${TEST_INGEST_TOKEN}`,
+          webhookId,
+          signingKeys: [TEST_BYTES_ACTIVE],
+        }),
+      )
+    }
+    const find = async (query: string) => {
+      const res = await worker.fetch(
+        new Request(`https://wtf.test/api/facilities/${bin}/events?${query}`, {
+          headers: authHeaders(),
+        }),
+      )
+      const { events } = (await res.json()) as ListEventsResponse
+      return events.map((ev) => ev.webhook_id).sort()
+    }
+    expect(await find('webhook_id=msg_1')).toEqual(['msg_1'])
+    // `_` is a wildcard of LIKE, which would find `msgx1` too.
+    expect(await find('webhook_id_contains=g_1')).toEqual(['msg_1', 'msg_10'])
+    expect(await find('webhook_id_contains=')).toHaveLength(3)
+  })
+
   it('isolates multi-facility bins and rejects invalid bin IDs', async () => {
     await worker.fetch(
       await createSignedRequest({

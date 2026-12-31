@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { concatBytes, encodeBase64, encodeHex, encodeUtf8 } from './base64.ts'
+import { findCause } from './cause.ts'
 import { verifyWebhook } from './engine.ts'
-import type { LocalKey } from './types.ts'
+import type { Diagnostic, DiagnosticCode, LocalKey } from './types.ts'
 
 // Fixed deterministic 32-byte fixture secrets (never real credentials).
 const BYTES_ACTIVE = new Uint8Array(32).map((_, i) => (i + 1) & 0xff)
@@ -492,5 +493,39 @@ describe('Standard Webhooks pure verifier — deterministic 14-vector suite', ()
     })
     expect(noKeysRes.verdict).toBe('UNVERIFIED_NO_KEYS')
     expect(noKeysRes.hints).toHaveLength(0)
+  })
+})
+
+describe('findCause', () => {
+  const diag = (
+    code: DiagnosticCode,
+    severity: Diagnostic['severity'],
+    details = {},
+  ): Diagnostic => ({ code, severity, message: '', details })
+  const failed = diag('SIGNATURE_VERIFICATION_FAILED', 'ERROR')
+  const warning = diag('DUPLICATE_WEBHOOK_SIGNATURE', 'WARN')
+
+  it('prefers a proven sender bug, then an error, then a warning', () => {
+    const proven = diag('LEGACY_SVIX_HEADERS_DETECTED', 'HINT', { validUnderSvix: true })
+    expect(findCause({ hints: [proven], diagnostics: [warning, failed] })).toBe(proven)
+    expect(findCause({ hints: [], diagnostics: [warning, failed] })).toBe(failed)
+    expect(findCause({ hints: [], diagnostics: [warning] })).toBe(warning)
+    expect(findCause({ hints: [], diagnostics: [] })).toBeUndefined()
+  })
+
+  it('does not let an old timestamp hide a signature that matches no key', () => {
+    const expired = diag('ARRIVAL_TIMESTAMP_EXPIRED', 'ERROR')
+    expect(findCause({ hints: [], diagnostics: [expired, failed] })).toBe(failed)
+    expect(findCause({ hints: [], diagnostics: [warning, expired] })).toBe(expired)
+  })
+
+  it('does not blame a symptom that could not reproduce the signature', () => {
+    for (const hint of [
+      diag('SIGNATURE_HEX_ENCODING_HINT', 'HINT', { exactMatch: false }),
+      diag('SIGNATURE_COMMA_DELIMITED_SUSPECTED', 'HINT', { recoveredWithSpaceSplit: false }),
+      diag('LEGACY_SVIX_HEADERS_DETECTED', 'HINT', { validUnderSvix: false }),
+    ]) {
+      expect(findCause({ hints: [hint], diagnostics: [failed] })).toBe(failed)
+    }
   })
 })

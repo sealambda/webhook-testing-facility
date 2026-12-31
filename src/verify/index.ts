@@ -5,6 +5,7 @@ export {
   encodeHex,
   encodeUtf8,
 } from './base64.ts'
+export { findCause } from './cause.ts'
 export { evaluateSkew, verifyWebhook } from './engine.ts'
 export type {
   Diagnostic,

@@ -125,16 +125,16 @@ strictly in `sessionStorage`).
 
 ## API Reference
 
-| Method   | Route                     | Auth                | Description                                                                                 |
-| -------- | ------------------------- | ------------------- | ------------------------------------------------------------------------------------------- |
-| `GET`    | `/health`                 | None                | Liveness probe                                                                              |
-| `POST`   | `/in/:ingestToken`        | Path token          | Ingest to `default` facility                                                                |
-| `POST`   | `/in/:binId/:ingestToken` | Path token          | Ingest to isolated `:binId` facility                                                        |
-| `GET`    | `/api/events`             | Bearer `READ_TOKEN` | List events (`since_seq`, `limit`, `webhook_id`, `sig_status`) + `retry_chains`             |
-| `GET`    | `/api/events/:eventId`    | Bearer `READ_TOKEN` | Full event detail (raw bytes b64/UTF-8, ordered headers, diagnostics, retry chain)          |
-| `DELETE` | `/api/events`             | Bearer `READ_TOKEN` | Clear all events in the facility                                                            |
-| `GET`    | `/api/config`             | Bearer `READ_TOKEN` | Read chaos/retention config + key metadata (never raw secrets)                              |
-| `PATCH`  | `/api/config`             | Bearer `READ_TOKEN` | Update `chaos_status`, `response_delay_ms`, `strict_reject`, `max_events`, `retention_days` |
+| Method   | Route                     | Auth                | Description                                                                                            |
+| -------- | ------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/health`                 | None                | Liveness probe                                                                                         |
+| `POST`   | `/in/:ingestToken`        | Path token          | Ingest to `default` facility                                                                           |
+| `POST`   | `/in/:binId/:ingestToken` | Path token          | Ingest to isolated `:binId` facility                                                                   |
+| `GET`    | `/api/events`             | Bearer `READ_TOKEN` | List events (`since_seq`, `limit`, `webhook_id`, `webhook_id_contains`, `sig_status`) + `retry_chains` |
+| `GET`    | `/api/events/:eventId`    | Bearer `READ_TOKEN` | Full event detail (raw bytes b64/UTF-8, ordered headers, diagnostics, retry chain)                     |
+| `DELETE` | `/api/events`             | Bearer `READ_TOKEN` | Clear all events in the facility                                                                       |
+| `GET`    | `/api/config`             | Bearer `READ_TOKEN` | Read chaos/retention config + key metadata (never raw secrets)                                         |
+| `PATCH`  | `/api/config`             | Bearer `READ_TOKEN` | Update `chaos_status`, `response_delay_ms`, `strict_reject`, `max_events`, `retention_days`            |
 
 All `/api/*` endpoints also accept `/api/facilities/:binId/*` for multi-facility
 isolation.

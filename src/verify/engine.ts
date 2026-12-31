@@ -474,7 +474,7 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
     diagnostics.push({
       code: 'SIGNATURE_VERIFICATION_FAILED',
       severity: 'ERROR',
-      message: `None of the ${v1Tokens.length} v1 signature token(s) matched any of the ${decodedKeys.length} local key(s).`,
+      message: `Checked ${v1Tokens.length} v1 signature${v1Tokens.length === 1 ? '' : 's'} against ${decodedKeys.length} usable local key${decodedKeys.length === 1 ? '' : 's'}: no match.`,
       details: { v1TokenCount: v1Tokens.length, usableKeyCount: decodedKeys.length },
     })
   }

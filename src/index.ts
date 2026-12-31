@@ -220,6 +220,7 @@ facilityApi.get('/events', resolveFacility, requireReadToken, async (c) => {
       sinceSeq: sinceSeq === undefined ? undefined : Number(sinceSeq),
       limit: limit === undefined ? undefined : Number(limit),
       webhookId: c.req.query('webhook_id'),
+      webhookIdContains: c.req.query('webhook_id_contains'),
       sigStatus: sigStatus as Verdict | undefined,
     }),
   )

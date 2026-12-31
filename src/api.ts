@@ -1,4 +1,4 @@
-import type { KeyStatus, Verdict, VerificationResult } from './verify/types.ts'
+import type { DiagnosticCode, KeyStatus, Verdict, VerificationResult } from './verify/types.ts'
 
 /** The JSON contract of `/api/*`, shared by the Worker and the inspector page. */
 
@@ -51,6 +51,8 @@ export interface EventSummary {
   rotation_state: VerificationResult['rotationState']
   arrival_skew_seconds: number | null
   hint_count: number
+  /** The diagnostic that explains the verdict best, or null for `VALID`. */
+  cause: DiagnosticCode | null
   enc_mode: string
   retry: {
     attempt_number: number
