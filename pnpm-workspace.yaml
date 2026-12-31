@@ -15,3 +15,7 @@ strictDepBuilds: true
 allowBuilds:
   esbuild: false
   workerd: false
+# GHSA-25qv-j4h4-x525 and GHSA-w7p6-25gg-jppr: miniflare and @cloudflare/vite-plugin pin ws 8.23.1.
+# Remove this when they depend on 8.23.4 or later.
+overrides:
+  ws@<8.23.4: 8.23.4
