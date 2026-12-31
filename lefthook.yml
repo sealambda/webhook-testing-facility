@@ -8,7 +8,7 @@ pre-commit:
   parallel: true
   commands:
     biome:
-      glob: "*.{ts,json,jsonc,css,html,grit}"
+      glob: "*.{ts,tsx,json,jsonc,css,html,grit}"
       run: pnpm exec biome check --write --no-errors-on-unmatched --files-ignore-unknown=true {staged_files}
       stage_fixed: true
     format:

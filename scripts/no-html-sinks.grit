@@ -11,5 +11,5 @@ or {
     `outerHTML`,
     `insertAdjacentHTML`
   },
-  register_diagnostic(span=$sink, message="Never write HTML in the inspector UI. Use the textContent and DOM builders of web/src/dom.ts.")
+  register_diagnostic(span=$sink, message="Never write HTML in the inspector UI. React renders text safely.")
 }

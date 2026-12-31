@@ -37,13 +37,15 @@ built on **Cloudflare Workers + SQLite Durable Objects** (Free Tier compatible).
   warnings.
 - **Offline "Paste & Diagnose" Playground:** Runs `src/verify/` 100% locally in
   the browser with zero network calls.
+- **Shareable Links:** The URL holds the facility, the selected event, and the
+  filters, but never a token. Whoever opens the link needs a `READ_TOKEN`.
 - **Single- or Multi-Facility Routing:** Works out of the box on
   `/in/:ingestToken` and `/api/*`, and also supports isolated bins at
   `/in/:binId/:ingestToken` and `/api/facilities/:binId/*`.
 - **Zero Server-Side Forwarding (No SSRF):** Strict `Content-Security-Policy`,
   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, zero
-  `innerHTML`, zero `console.log` in `src/`, and one runtime dependency
-  ([Hono](https://hono.dev)).
+  `innerHTML`, zero `console.log` in `src/`, and one runtime dependency in the
+  Worker ([Hono](https://hono.dev)).
 
 ## 60-Second Quickstart
 
@@ -158,7 +160,7 @@ pnpm run dev
 | `pnpm run lint`      | Biome: format, lint and the security rules of [SECURITY.md](SECURITY.md)                           |
 | `pnpm run format`    | Biome again, but it fixes what it can                                                              |
 | `pnpm run knip`      | Finds unused files, exports and dependencies                                                       |
-| `pnpm run test`      | Unit tests in Node.js, and integration tests of the Worker and its Durable Object in `workerd`     |
+| `pnpm run test`      | Tests of the verifier in Node.js, the inspector in jsdom, and the Worker in `workerd`              |
 | `nix flake check`    | Markdown, Nix, workflow and spelling checks shared by all Sealambda repositories                   |
 
 ## License

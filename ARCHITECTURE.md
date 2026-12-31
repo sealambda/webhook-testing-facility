@@ -59,8 +59,13 @@ flowchart LR
   check on both sides.
 - **`index.html` and `web/` (Static Inspector SPA):** Vite builds the page into
   `dist/client/` and the Worker into `dist/worker/`, and `wrangler deploy`
-  uploads both. There are zero external CDNs or runtime dependencies. Tokens
-  live only in `sessionStorage`, never in URLs.
+  uploads both. The page is React with TanStack Router, which keeps the
+  facility, the event and the filters in the URL, and TanStack Query, which
+  polls and caches `/api/*`. Everything is bundled, with zero external CDNs. The
+  read token lives only in `sessionStorage` and the signing secrets of the
+  playground only in memory; neither is ever in a URL. Vite's dev server does
+  not send `web/public/_headers`, so check a change to the Content Security
+  Policy with `pnpm run build && pnpm exec wrangler dev`.
 
 ## Storage Lifecycle & PITR Note
 
@@ -80,7 +85,7 @@ flowchart LR
 | Unauthenticated ingest / data exfiltration | Separate `INGEST_TOKEN` and `READ_TOKEN`, compared in constant time over their SHA-256 digests.                                                                                                                                                                                    |
 | Secret leakage                             | Raw `whsec_` secrets are stripped from `KeyDiagnostic`, never returned by `/api/config`, and Biome forbids `console` in `src/`. Workers Logs are off in `wrangler.jsonc`, because an invocation log stores the request URL, which holds the ingest token, and the request headers. |
 | SSRF via webhook forwarding                | Eliminated by design — WTF performs **zero** server-side outbound HTTP requests.                                                                                                                                                                                                   |
-| Stored XSS from malicious payloads         | Strict CSP (`default-src 'self'`), lint ban on `innerHTML`/`outerHTML`/`insertAdjacentHTML`, and pure `textContent` rendering.                                                                                                                                                     |
+| Stored XSS from malicious payloads         | Strict CSP (`default-src 'self'`), lint ban on `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`dangerouslySetInnerHTML`, and React text rendering.                                                                                                                                   |
 | DoS via huge payloads / long delays        | Streaming body cap (default `1 MiB`, `413` on overflow) and `response_delay_ms` hard-capped at `5000 ms`.                                                                                                                                                                          |
 | Timing side channels                       | Constant-time token checks and Web Crypto `crypto.subtle.verify`.                                                                                                                                                                                                                  |
 

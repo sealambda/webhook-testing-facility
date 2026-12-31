@@ -2,7 +2,8 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
-    "types": ["node"]
+    "types": ["node"],
+    "jsx": "react-jsx"
   },
-  "include": ["*.config.ts", "src/verify/**/*.test.ts", "web/src/**/*.test.ts"]
+  "include": ["*.config.ts", "src/verify/**/*.test.ts", "web/src/**/*.test.*"]
 }

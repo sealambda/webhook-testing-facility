@@ -28,8 +28,9 @@ WTF enforces the following design guarantees in code, Biome rules, and tests:
 5. **Strict XSS Prevention:** Webhook payloads and headers are never rendered as
    HTML or SVG. The static Inspector SPA enforces a strict Content Security
    Policy (`default-src 'self'`), bans
-   `innerHTML`/`outerHTML`/`insertAdjacentHTML` with a lint rule and a test, and
-   uses `textContent` DOM builders exclusively.
+   `innerHTML`/`outerHTML`/`insertAdjacentHTML` and React's
+   `dangerouslySetInnerHTML` with lint rules and a test, and renders everything
+   as React text.
 6. **Hardened API Responses:** All Worker responses set
    `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 

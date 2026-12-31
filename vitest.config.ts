@@ -8,8 +8,9 @@ import {
 } from './test/constants.ts'
 
 /**
- * Two projects:
+ * Three projects:
  * - `unit`: the portable verifier and the browser code, next to their source, in Node.
+ * - `web`: the pages of the inspector, rendered in jsdom against a stub of the API.
  * - `workerd`: the Worker and its Durable Object in the Workers runtime, with the real bindings of
  *   `wrangler.jsonc`.
  */
@@ -20,6 +21,13 @@ export default defineConfig({
         test: {
           name: 'unit',
           include: ['src/verify/**/*.test.ts', 'web/src/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
+          name: 'web',
+          environment: 'jsdom',
+          include: ['web/src/**/*.test.tsx'],
         },
       },
       {

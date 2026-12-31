@@ -1,8 +1,9 @@
 {
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "lib": ["ES2024", "DOM", "DOM.Iterable"]
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx"
   },
-  "include": ["web/src/**/*.ts"],
-  "exclude": ["web/src/**/*.test.ts"]
+  "include": ["web/src"],
+  "exclude": ["web/src/**/*.test.*"]
 }

@@ -1,51 +1,3 @@
-type Child = Node | string | number | null | undefined | false
-
-interface ElOptions {
-  className?: string | undefined
-  text?: string
-  title?: string
-  attrs?: Record<string, string>
-  on?: Partial<Record<keyof HTMLElementEventMap, (ev: Event) => void>>
-}
-
-export function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  options: ElOptions = {},
-  ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag)
-  if (options.className) node.className = options.className
-  if (options.text !== undefined) node.textContent = options.text
-  if (options.title) node.title = options.title
-  if (options.attrs) {
-    for (const [k, v] of Object.entries(options.attrs)) {
-      node.setAttribute(k, v)
-    }
-  }
-  if (options.on) {
-    for (const [eventName, handler] of Object.entries(options.on)) {
-      if (handler) {
-        node.addEventListener(eventName, handler)
-      }
-    }
-  }
-  for (const child of children) {
-    if (child === null || child === undefined || child === false) continue
-    if (typeof child === 'string' || typeof child === 'number') {
-      node.appendChild(document.createTextNode(String(child)))
-    } else {
-      node.appendChild(child)
-    }
-  }
-  return node
-}
-
-export function clear(node: Element): void {
-  while (node.firstChild) {
-    node.removeChild(node.firstChild)
-  }
-}
-
 export function formatJsonPretty(rawUtf8: string): { isJson: boolean; formatted: string } {
   try {
     const parsed: unknown = JSON.parse(rawUtf8)
@@ -107,8 +59,8 @@ export function parseHeaderLines(text: string): [string, string][] {
   return result
 }
 
-export function formatRelativeTime(timestampMs: number): string {
-  const diffSec = Math.round((Date.now() - timestampMs) / 1000)
+export function formatRelativeTime(timestampMs: number, nowMs: number): string {
+  const diffSec = Math.round((nowMs - timestampMs) / 1000)
   if (Math.abs(diffSec) < 5) return 'just now'
   if (diffSec > 0) {
     if (diffSec < 60) return `${diffSec}s ago`
@@ -123,13 +75,4 @@ export function formatRelativeTime(timestampMs: number): string {
 
 export function formatIsoTime(timestampMs: number): string {
   return new Date(timestampMs).toISOString()
-}
-
-export function escapeHtmlForDisplay(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
 }

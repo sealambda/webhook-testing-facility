@@ -36,13 +36,23 @@
     }
   },
   "dependencies": {
-    "hono": "^5.0.5"
+    "@tanstack/react-query": "^5.108.9",
+    "@tanstack/react-router": "^1.172.1",
+    "hono": "^5.0.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
     "@cloudflare/vite-plugin": "^1.72.4",
     "@cloudflare/vitest-plugin": "^1.13.2",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "jsdom": "^31.3.0",
     "knip": "^6.58.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",

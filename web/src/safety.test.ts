@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { concatBytes, encodeBase64, encodeHex, encodeUtf8 } from '../../src/verify/base64.ts'
 import { verifyWebhook } from '../../src/verify/engine.ts'
 import type { LocalKey } from '../../src/verify/types.ts'
-import { buildCurlCommand, escapeHtmlForDisplay, parseHeaderLines } from './dom.ts'
+import { buildCurlCommand, parseHeaderLines } from './format.ts'
 
 const KEY_BYTES = new Uint8Array(32).map((_, i) => (i + 23) & 0xff)
 const KEY_BYTES_ALT = new Uint8Array(32).map((_, i) => (i + 97) & 0xff)
@@ -60,24 +60,19 @@ describe('Inspector UI safety & offline Paste & Diagnose', () => {
     }
 
     const webSrcDir = join(process.cwd(), 'web', 'src')
-    const files = readdirSync(webSrcDir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
+    const files = readdirSync(webSrcDir).filter((f) => /\.tsx?$/.test(f) && !f.includes('.test.'))
     expect(files.length).toBeGreaterThanOrEqual(5)
     for (const file of files) {
       const content = readFileSync(join(webSrcDir, file), 'utf8')
       expect(content).not.toMatch(/\.innerHTML\b/)
       expect(content).not.toMatch(/\.outerHTML\b/)
       expect(content).not.toMatch(/\.insertAdjacentHTML\b/)
+      expect(content).not.toMatch(/dangerouslySetInnerHTML/)
     }
   })
 
-  it('escapes XSS payloads in headers and body and safely quotes curl output', () => {
+  it('safely quotes hostile headers and bodies in the curl output', () => {
     const xssPayload = `<script>alert(1)</script><svg onload="alert('xss')"><b>`
-    const escaped = escapeHtmlForDisplay(xssPayload)
-    expect(escaped).not.toContain('<script>')
-    expect(escaped).not.toContain('<svg')
-    expect(escaped).toContain('&lt;script&gt;')
-    expect(escaped).toContain('&lt;svg onload=&quot;alert(&#39;xss&#39;)&quot;&gt;')
-
     const curl = buildCurlCommand(
       'https://example.com/in/tok',
       'POST',

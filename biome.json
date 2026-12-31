@@ -37,12 +37,13 @@
       "linter": { "rules": { "suspicious": { "noConsole": "error" } } }
     },
     {
-      "includes": ["src/verify/**", "web/src/**", "!**/*.test.ts"],
+      "includes": ["src/verify/**", "web/src/**", "!**/*.test.ts", "!**/*.test.tsx"],
       "linter": { "rules": { "correctness": { "noNodejsModules": "error" } } }
     },
     {
-      "includes": ["web/src/**", "!**/*.test.ts"],
-      "plugins": ["./scripts/no-html-sinks.grit"]
+      "includes": ["web/src/**", "!**/*.test.ts", "!**/*.test.tsx"],
+      "plugins": ["./scripts/no-html-sinks.grit"],
+      "linter": { "rules": { "security": { "noDangerouslySetInnerHtml": "error" } } }
     }
   ]
 }
