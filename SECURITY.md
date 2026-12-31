@@ -1,47 +1,54 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Report a vulnerability
 
-If you discover a security vulnerability in Webhook Testing Facility (WTF),
-please **do not** open a public GitHub issue with exploit details. Report it
-privately via GitHub Security Advisories or by contacting the repository
-maintainers directly.
+Report it privately with
+[GitHub's form](https://github.com/sealambda/webhook-testing-facility/security/advisories/new).
+Never open a public issue for it.
 
-## Security Invariants
+The
+[Sealambda security policy](https://github.com/sealambda/.github/blob/main/SECURITY.md)
+says what to include, what to expect and which rules good-faith research
+follows. Only the latest commit of `main` receives security fixes.
 
-WTF enforces the following design guarantees in code, Biome rules, and tests:
+## Run a facility safely
 
-1. **Zero Secret / Payload Logging:** Biome's `noConsole` is an error across
-   `src/`, and `wrangler.jsonc` turns Workers Logs off, because an invocation
-   log stores the request URL (with the ingest token) and the headers. Request
-   bodies, headers, and `whsec_` signing secrets are never logged or returned in
-   API responses (`GET /api/config` returns key `id` and `status` metadata
-   only).
-2. **Exact Raw Byte Verification:** Bodies are read once as raw bytes via
-   streaming caps (`request.body.getReader()`) and never parsed and
-   re-stringified prior to HMAC-SHA256 verification.
-3. **Constant-Time Auth & Verification:** Ingest and read tokens are hashed with
-   SHA-256 and compared with `crypto.subtle.timingSafeEqual`. Standard Webhooks
-   `v1` signatures are verified using Web Crypto `crypto.subtle.verify`.
-4. **No Server-Side Outbound Forwarding (Zero SSRF):** WTF never fetches
-   user-supplied URLs from the Worker or Durable Object.
-5. **Strict XSS Prevention:** Webhook payloads and headers are never rendered as
-   HTML or SVG. The static Inspector SPA enforces a strict Content Security
-   Policy (`default-src 'self'`), bans
-   `innerHTML`/`outerHTML`/`insertAdjacentHTML` and React's
-   `dangerouslySetInnerHTML` with lint rules and a test, and renders everything
-   as React text.
-6. **Hardened API Responses:** All Worker responses set
-   `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
+- **Use long random tokens.** Generate each one with `openssl rand -hex 32`, and
+  use different values for `INGEST_TOKEN` and `READ_TOKEN`.
+- **Treat the ingest URL as a secret.** It contains the `INGEST_TOKEN`. Whoever
+  has it can store events, but cannot read them.
+- **Treat the `READ_TOKEN` as access to every payload.** Bodies and headers are
+  stored without encryption by WTF, and the API returns them. This includes any
+  credential that a sender puts in a header.
+- **Separate teams with `FACILITIES_JSON`.** Facilities that it does not list
+  all share the same tokens. See
+  [Facilities](docs/reference/configuration.md#facilities).
+- **Leave `ALLOW_CF_ACCESS_AUTH` off unless Cloudflare Access covers every
+  hostname of the Worker.** The Worker trusts the header
+  `Cf-Access-Authenticated-User-Email` and does not verify the Access JWT. On a
+  hostname without Access, such as `*.workers.dev`, anyone can send that header
+  and read every event.
+- **Remember that deleted events remain recoverable.** Cloudflare keeps up to 30
+  days of recovery history for a SQLite Durable Object, so avoid live production
+  payloads that must be erasable.
 
-## Operational Recommendations
+## Security invariants
 
-- Use long random values (32+ bytes) for `INGEST_TOKEN` and `READ_TOKEN`.
-- Only set `ALLOW_CF_ACCESS_AUTH=true` when the deployment is strictly protected
-  behind Cloudflare Access; never enable it on a publicly reachable Worker. The
-  Worker trusts the `Cf-Access-Authenticated-User-Email` header and does not
-  verify the Access JWT, so on any hostname that Access does not cover, such as
-  `*.workers.dev`, anyone can send that header and read every event.
-- Remember that Cloudflare SQLite Durable Objects maintain **Point-in-Time
-  Recovery (PITR)** history (up to 30 days). Treat self-hosted facilities as
-  sensitive storage when capturing live production payloads.
+A change that breaks one of these is a vulnerability:
+
+1. **No secret leaves the Worker.** The code in `src/` logs nothing, and
+   `wrangler.jsonc` keeps Workers Logs off. No response contains a signing
+   secret.
+2. **The body is verified as received.** It is read once as bytes, and never
+   parsed and serialized again before the check.
+3. **Comparisons take constant time.** Tokens are compared with
+   `crypto.subtle.timingSafeEqual` over SHA-256 digests, and signatures with
+   `crypto.subtle.verify`.
+4. **The server sends no request to an address that a user supplies.**
+5. **A payload is never rendered as HTML or SVG.** The inspector shows it as
+   text, and its Content Security Policy allows only its own files.
+6. **API and ingest responses are not cached or sniffed.** They set
+   `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+
+The [threat model](ARCHITECTURE.md#threat-model) explains how the code enforces
+them.

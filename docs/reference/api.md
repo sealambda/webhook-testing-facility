@@ -1,0 +1,107 @@
+# HTTP API
+
+The routes of the Worker. The response types are in
+[`src/api.ts`](../../src/api.ts) and
+[`src/verify/types.ts`](../../src/verify/types.ts).
+
+## Routes
+
+| Method   | Path                   | Authentication | Description                                          |
+| -------- | ---------------------- | -------------- | ---------------------------------------------------- |
+| `POST`   | `/in/:ingestToken`     | Token in path  | [Receive a webhook](#receive-a-webhook)              |
+| `GET`    | `/api/events`          | `READ_TOKEN`   | [List events](#list-events)                          |
+| `GET`    | `/api/events/:eventId` | `READ_TOKEN`   | [Read an event](#read-an-event)                      |
+| `DELETE` | `/api/events`          | `READ_TOKEN`   | Delete every event of the facility                   |
+| `GET`    | `/api/config`          | `READ_TOKEN`   | Read the settings, and the ID and status of each key |
+| `PATCH`  | `/api/config`          | `READ_TOKEN`   | [Change the settings](#change-the-settings)          |
+| `GET`    | `/api/auth/status`     | None           | Say whether the request is authorized                |
+| `GET`    | `/health`              | None           | Say that the Worker runs                             |
+
+These paths use the facility `default`. For
+[another facility](configuration.md#facilities), use `/in/:binId/:ingestToken`
+and `/api/facilities/:binId/*`.
+
+Send the read token as `Authorization: Bearer <READ_TOKEN>`. Times are Unix
+milliseconds, except `webhook_timestamp`, which is the header as the sender sent
+it.
+
+## Receive a webhook
+
+`POST /in/:ingestToken` stores the request and answers with the `chaos_status`
+of the facility, or with 401 when `strict_reject` is on and the verdict is
+`INVALID`. A 204 has no body.
+
+```json
+{
+  "received": true,
+  "event_id": "evt_103865fcf5cf4c8d8259c4c294d817ca",
+  "seq": 1,
+  "verdict": "VALID",
+  "rotation_state": "SINGLE_ACTIVE"
+}
+```
+
+[Diagnostics](diagnostics.md) explains `verdict` and `rotation_state`.
+
+## List events
+
+`GET /api/events` returns `events`, the `retry_chains` of their webhook IDs, and
+`latest_seq`, the highest `seq` in the facility. Filters combine.
+
+| Parameter             | Description                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| `limit`               | How many events to return, 1 to 200. The default is 50, and a higher number counts as 200. |
+| `since_seq`           | Only events with a higher `seq`, oldest first. Without it, the newest event comes first.   |
+| `webhook_id`          | Only events with exactly this `webhook-id`.                                                |
+| `webhook_id_contains` | Only events with this text in the `webhook-id`. Case matters.                              |
+| `sig_status`          | Only events with this [verdict](diagnostics.md#verdicts).                                  |
+
+To follow new events, pass the `seq` of the last event that you read as
+`since_seq`.
+
+An event in the list has `cause`, the code of the diagnostic that explains its
+verdict best, and `retry`, its place among the attempts with the same
+`webhook-id`. A retry chain covers the events that the facility still holds.
+
+## Read an event
+
+`GET /api/events/:eventId` returns one event with:
+
+- `raw_body_b64`, the exact body as Base64, and `raw_body_utf8`, the same as
+  text. `is_valid_utf8` is `false` when the text cannot show every byte.
+- `headers`, as name and value pairs. The Workers runtime gives the names in
+  lowercase and sorted, and joins the values of a repeated header with commas.
+- `verification`, the full report: tokens, keys, the matches between them, clock
+  skew, diagnostics and hints. `skew.liveSkewSeconds` is the age at the time of
+  this request.
+- `retry_chain`, every attempt with the same `webhook-id`, or `null` without
+  one.
+
+## Change the settings
+
+`PATCH /api/config` takes a JSON object with one or more of the
+[facility settings](configuration.md#facility-settings) and returns all of them.
+Unknown names are ignored.
+
+```bash
+curl -sS -X PATCH "$WTF_URL/api/config" \
+  -H "Authorization: Bearer $READ_TOKEN" \
+  --data-raw '{"chaos_status":503,"response_delay_ms":1000}'
+```
+
+## Errors
+
+An error has the form `{"error":"<CODE>","message":"<text>"}`.
+
+| Status | Code                          | Cause                                                       |
+| ------ | ----------------------------- | ----------------------------------------------------------- |
+| 400    | `INVALID_BIN_ID`              | The bin ID has a character or a length that is not allowed. |
+| 400    | `INVALID_QUERY`               | A query parameter is not valid.                             |
+| 400    | `INVALID_JSON`                | The body of `PATCH /api/config` is not JSON.                |
+| 400    | `INVALID_CONFIG`              | A setting is out of range.                                  |
+| 401    | `UNAUTHORIZED`                | The token is missing or wrong.                              |
+| 404    | `EVENT_NOT_FOUND`             | The event does not exist, or the facility deleted it.       |
+| 404    | `NOT_FOUND`                   | The path does not exist.                                    |
+| 405    | `METHOD_NOT_ALLOWED`          | The `Allow` header names the right methods.                 |
+| 413    | `PAYLOAD_TOO_LARGE`           | The body is larger than `MAX_BODY_BYTES`.                   |
+| 503    | `INGEST_TOKEN_NOT_CONFIGURED` | The facility has no ingest token.                           |
