@@ -20,6 +20,11 @@ const LEADING_ZERO_INT_RE = /^0[0-9]+$/
 const KNOWN_NON_SYMMETRIC_VERSIONS = new Set(['v1a', 'v2a'])
 const VERSION_TOKEN_RE = /^v[0-9]+[a-z]*$/
 const WHSEC_PREFIX = 'whsec_'
+/**
+ * Between two `webhook-signature` headers that the Workers runtime joined into one value. It needs a
+ * complete `<version>,<signature>` before it, so `v1, <signature>` stays one malformed token.
+ */
+const JOINED_HEADERS_RE = /(?<=,[^,\s]+),\s+/
 
 interface ExtractedHeader {
   values: string[]
@@ -197,19 +202,20 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
     }
   }
 
-  const combinedSignature = sigHeader.values.length > 0 ? sigHeader.values.join(' ') : null
-  if (sigHeader.values.length === 0) {
+  const signatureValues = sigHeader.values.flatMap((value) => value.split(JOINED_HEADERS_RE))
+  const combinedSignature = signatureValues.length > 0 ? signatureValues.join(' ') : null
+  if (signatureValues.length === 0) {
     diagnostics.push({
       code: 'MISSING_WEBHOOK_SIGNATURE',
       severity: 'ERROR',
       message: 'Missing required "webhook-signature" header.',
     })
-  } else if (sigHeader.values.length > 1) {
+  } else if (signatureValues.length > 1) {
     diagnostics.push({
       code: 'DUPLICATE_WEBHOOK_SIGNATURE',
       severity: 'WARN',
-      message: `Multiple "webhook-signature" header lines (${sigHeader.values.length}) were joined with spaces. Standard Webhooks prefers a single space-delimited header.`,
-      details: { count: sigHeader.values.length },
+      message: `The signatures came in ${signatureValues.length} "webhook-signature" headers, or were joined with ", ". A receiver that splits only on spaces can reject this. Send one header with a space between the signatures.`,
+      details: { count: signatureValues.length },
     })
   }
 
@@ -517,7 +523,7 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
       rawBody: input.rawBody,
       webhookId,
       webhookTimestamp,
-      rawSignatureHeaders: sigHeader.values,
+      rawSignatureHeaders: signatureValues,
       tokens,
       keys: input.keys,
       decodedKeys: decodedKeys.map(({ key, bytes }) => ({ key, bytes })),

@@ -19,7 +19,7 @@ export interface HintContext {
   decodedKeys: readonly { key: LocalKey; bytes: Uint8Array }[]
 }
 
-const COMMA_DELIMITED_SIG_RE = /v\d+[a-z]*,[^,\s]+,\s*v\d+[a-z]*,/
+const COMMA_DELIMITED_SIG_RE = /v\d+[a-z]*,[^,\s]+,v\d+[a-z]*,/
 
 async function hmacSha256(keyBytes: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
   const keyBuf = keyBytes.slice()

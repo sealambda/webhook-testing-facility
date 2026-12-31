@@ -245,6 +245,48 @@ describe('Standard Webhooks pure verifier — deterministic 14-vector suite', ()
     expect(codes(dupSigRes.diagnostics)).toContain('DUPLICATE_WEBHOOK_SIGNATURE')
   })
 
+  it('accepts a signature at any place of repeated headers that the runtime joined with ", "', async () => {
+    const rawBody = encodeUtf8('{"event":"header.joined"}')
+    const good = await signV1(BYTES_ACTIVE, FIXED_ID, FIXED_TS_STR, rawBody)
+    const other = await signV1(BYTES_RETIRING, FIXED_ID, FIXED_TS_STR, rawBody)
+    const verifySignature = (signature: string) =>
+      verifyWebhook({
+        headers: [
+          ['webhook-id', FIXED_ID],
+          ['webhook-timestamp', FIXED_TS_STR],
+          ['webhook-signature', signature],
+        ],
+        rawBody,
+        keys: [KEY_ACTIVE],
+        receivedAtMs: FIXED_NOW_MS,
+      })
+
+    for (const joined of [
+      `${good}, ${other}`,
+      `${other}, ${good}`,
+      `${other}, ${good}, ${other}`,
+      `${other} ${good}, ${other}`,
+      `${good}, garbage`,
+      `garbage, ${good}`,
+    ]) {
+      const res = await verifySignature(joined)
+      expect(res.verdict, joined).toBe('VALID_WITH_WARNINGS')
+      expect(res.rotationState, joined).toBe('SINGLE_ACTIVE')
+    }
+
+    const noMatch = await verifySignature(`${other}, ${other}`)
+    expect(noMatch.verdict).toBe('INVALID')
+    expect(codes(noMatch.diagnostics)).toEqual([
+      'DUPLICATE_WEBHOOK_SIGNATURE',
+      'SIGNATURE_VERIFICATION_FAILED',
+    ])
+
+    // A space inside one signature is a malformed token, not a second header.
+    const spaced = await verifySignature(good.replace(',', ', '))
+    expect(spaced.verdict).toBe('INVALID')
+    expect(codes(spaced.diagnostics)).not.toContain('DUPLICATE_WEBHOOK_SIGNATURE')
+  })
+
   it('TV-08: arrival timestamp expired (>+300s) and future (<-300s) return INVALID', async () => {
     const rawBody = encodeUtf8('{"event":"skew"}')
     const sig = await signV1(BYTES_ACTIVE, FIXED_ID, FIXED_TS_STR, rawBody)
