@@ -344,13 +344,9 @@ export class FacilityDO extends DurableObject {
   }
 
   private pruneRingBuffer(maxEvents: number): void {
-    this.sql.exec(
-      `DELETE FROM events
-       WHERE seq NOT IN (
-         SELECT seq FROM events ORDER BY seq DESC LIMIT ?
-       )`,
-      maxEvents,
-    )
+    // A range on the primary key: `NOT IN` would read every kept row on each ingest, and the Free
+    // Tier limits the rows read per day.
+    this.sql.exec('DELETE FROM events WHERE seq <= (SELECT MAX(seq) FROM events) - ?', maxEvents)
   }
 
   private async syncRetentionAlarm(retentionDays: number): Promise<void> {

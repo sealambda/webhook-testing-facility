@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { env, exports } from 'cloudflare:workers'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { EventDetail, FacilityConfig, ListEventsResponse } from '../src/api.ts'
 import { encodeUtf8 } from '../src/verify/base64.ts'
 import {
@@ -329,6 +329,31 @@ describe('Webhook Testing Facility — Worker & SQLite FacilityDO integration', 
     expect(list.events).toHaveLength(3)
     expect(list.events.map((e) => e.webhook_id)).toEqual(['msg_ring_5', 'msg_ring_4', 'msg_ring_3'])
     expect(list.latest_seq).toBe(5)
+  })
+
+  it('prunes the ring buffer without scanning the events that it keeps', async () => {
+    const stub = env.FACILITY_DO.getByName('ring-cost-bin')
+    await stub.getConfig('ring-cost-bin')
+
+    await runInDurableObject(stub, async (instance, { storage: { sql } }) => {
+      sql.exec(`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+        INSERT INTO events (event_id, received_at, http_method, body_bytes, response_status,
+                            headers_json, raw_body, verification_json, sig_status)
+        SELECT 'evt_' || i, i, 'POST', 0, 200, '[]', x'', '{}', 'VALID' FROM n`)
+
+      const exec = vi.spyOn(sql, 'exec')
+      await instance.updateConfig({ max_events: 299 }, 'ring-cost-bin')
+      const rowsRead = exec.mock.results.reduce((sum, { value }) => sum + value.rowsRead, 0)
+      exec.mockRestore()
+
+      expect(sql.exec('SELECT MIN(seq) AS min, COUNT(*) AS n FROM events').one()).toEqual({
+        min: 2,
+        n: 299,
+      })
+      expect(rowsRead).toBeGreaterThan(0)
+      expect(rowsRead).toBeLessThan(20)
+    })
   })
 
   it('deletes expired events and keeps fresh events when DO retention alarm fires', async () => {
