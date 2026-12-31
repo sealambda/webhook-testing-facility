@@ -41,15 +41,15 @@ tolerance is 300 seconds in both directions.
 
 WTF looks for these sender mistakes only when the verdict is `INVALID`.
 
-| Code                                  | What the sender did                                                                    | Fix                                                                              |
-| ------------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `KEY_ENCODING_LITERAL_UTF8_HINT`      | Used the text of the secret as the key, with or without `whsec_`.                      | Remove `whsec_`, then Base64-decode the rest to get the key.                     |
-| `BODY_RESERIALIZED_HINT`              | Signed compact JSON, but sent other bytes.                                             | Serialize the body once. Sign and send the same bytes.                           |
-| `SIGNED_WITHOUT_METADATA_HINT`        | Signed the body alone.                                                                 | Sign `<webhook-id>.<webhook-timestamp>.<body>`.                                  |
-| `SIGNATURE_HEX_ENCODING_HINT`         | Sent the signature as 64 hexadecimal characters.                                       | Encode the signature as Base64.                                                  |
-| `SIGNATURE_COMMA_DELIMITED_SUSPECTED` | Separated several signatures with commas, or sent several `webhook-signature` headers. | Send one header with a space between the signatures: `v1,<sig> v1,<sig>`.        |
-| `LEGACY_SVIX_HEADERS_DETECTED`        | Sent `svix-id`, `svix-timestamp` or `svix-signature`.                                  | Rename the headers to `webhook-id`, `webhook-timestamp` and `webhook-signature`. |
-| `TIMESTAMP_MILLISECONDS_DETECTED`     | Sent the timestamp in milliseconds.                                                    | Divide by 1000 and send whole seconds.                                           |
+| Code                                  | What the sender did                                               | Fix                                                                              |
+| ------------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `KEY_ENCODING_LITERAL_UTF8_HINT`      | Used the text of the secret as the key, with or without `whsec_`. | Remove `whsec_`, then Base64-decode the rest to get the key.                     |
+| `BODY_RESERIALIZED_HINT`              | Signed compact JSON, but sent other bytes.                        | Serialize the body once. Sign and send the same bytes.                           |
+| `SIGNED_WITHOUT_METADATA_HINT`        | Signed the body alone.                                            | Sign `<webhook-id>.<webhook-timestamp>.<body>`.                                  |
+| `SIGNATURE_HEX_ENCODING_HINT`         | Sent the signature as 64 hexadecimal characters.                  | Encode the signature as Base64.                                                  |
+| `SIGNATURE_COMMA_DELIMITED_SUSPECTED` | Separated several signatures with a comma and no space.           | Send one header with a space between the signatures: `v1,<sig> v1,<sig>`.        |
+| `LEGACY_SVIX_HEADERS_DETECTED`        | Sent `svix-id`, `svix-timestamp` or `svix-signature`.             | Rename the headers to `webhook-id`, `webhook-timestamp` and `webhook-signature`. |
+| `TIMESTAMP_MILLISECONDS_DETECTED`     | Sent the timestamp in milliseconds.                               | Divide by 1000 and send whole seconds.                                           |
 
 The first three appear only when the mistake reproduces the signature, so they
 are proven. The hex, comma and Svix hints can also report a symptom that does
@@ -63,25 +63,22 @@ A single error makes the verdict `INVALID`.
 
 ### Headers
 
-| Code                          | Severity         | Meaning                                                                      |
-| ----------------------------- | ---------------- | ---------------------------------------------------------------------------- |
-| `MISSING_WEBHOOK_ID`          | Error            | There is no `webhook-id` header.                                             |
-| `MISSING_WEBHOOK_TIMESTAMP`   | Error            | There is no `webhook-timestamp` header.                                      |
-| `MISSING_WEBHOOK_SIGNATURE`   | Error            | There is no `webhook-signature` header.                                      |
-| `EMPTY_WEBHOOK_ID`            | Error            | The `webhook-id` header is empty.                                            |
-| `DUPLICATE_WEBHOOK_ID`        | Error or warning | The header is repeated: an error with different values, otherwise a warning. |
-| `DUPLICATE_WEBHOOK_TIMESTAMP` | Error or warning | The header is repeated: an error with different values, otherwise a warning. |
-| `DUPLICATE_WEBHOOK_SIGNATURE` | Warning          | The header is repeated. The verifier joins the values with spaces.           |
+| Code                          | Severity         | Meaning                                                                                                                                                          |
+| ----------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MISSING_WEBHOOK_ID`          | Error            | There is no `webhook-id` header.                                                                                                                                 |
+| `MISSING_WEBHOOK_TIMESTAMP`   | Error            | There is no `webhook-timestamp` header.                                                                                                                          |
+| `MISSING_WEBHOOK_SIGNATURE`   | Error            | There is no `webhook-signature` header.                                                                                                                          |
+| `EMPTY_WEBHOOK_ID`            | Error            | The `webhook-id` header is empty.                                                                                                                                |
+| `DUPLICATE_WEBHOOK_ID`        | Error or warning | The header is repeated: an error with different values, otherwise a warning.                                                                                     |
+| `DUPLICATE_WEBHOOK_TIMESTAMP` | Error or warning | The header is repeated: an error with different values, otherwise a warning.                                                                                     |
+| `DUPLICATE_WEBHOOK_SIGNATURE` | Warning          | The header is repeated, or its signatures are separated with a comma and a space. The verifier checks all of them, but a strict receiver can reject the webhook. |
 
-The three `DUPLICATE_*` codes appear only in the playground. For a received
-webhook, the Workers runtime has already joined a repeated header into one
-value, with a comma and a space:
-
-- A repeated `webhook-id` or `webhook-timestamp` is one wrong value, so the
-  webhook is `INVALID`.
-- Of a repeated `webhook-signature`, only the last signature stays readable. The
-  others get `INVALID_SIGNATURE_BASE64`. The webhook is `INVALID` if only one of
-  those would match a key.
+`DUPLICATE_WEBHOOK_ID` and `DUPLICATE_WEBHOOK_TIMESTAMP` appear only in the
+playground. For a received webhook, the Workers runtime has already joined a
+repeated header into one value, with a comma and a space. A repeated ID or
+timestamp is then one wrong value, so the webhook is `INVALID`. The verifier can
+separate signatures again, because no signature contains a comma followed by a
+space.
 
 ### Timestamp
 

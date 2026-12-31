@@ -90,6 +90,30 @@ describe('Webhook Testing Facility — Worker & SQLite FacilityDO integration', 
     expect(JSON.stringify(badDetail)).not.toContain(TEST_SECRET_ACTIVE)
   })
 
+  it('verifies repeated webhook-signature headers in any order', async () => {
+    for (const [first, second] of [
+      [TEST_BYTES_ACTIVE, encodeUtf8('unknown key')],
+      [encodeUtf8('unknown key'), TEST_BYTES_ACTIVE],
+    ] as const) {
+      const options = {
+        url: `https://wtf.test/in/${TEST_INGEST_TOKEN}`,
+        webhookId: 'msg_repeated_signature',
+        timestampSeconds: Math.floor(Date.now() / 1000),
+      }
+      const other = await createSignedRequest({ ...options, signingKeys: [second] })
+      const req = await createSignedRequest({
+        ...options,
+        signingKeys: [first],
+        extraHeaders: [['webhook-signature', other.headers.get('webhook-signature') ?? '']],
+      })
+      const res = await worker.fetch(req)
+      expect(await res.json()).toMatchObject({
+        verdict: 'VALID_WITH_WARNINGS',
+        rotation_state: 'SINGLE_ACTIVE',
+      })
+    }
+  })
+
   it('enforces constant-time auth, method checks, body cap, and never leaks whsec_ secrets', async () => {
     // Bad ingest token -> 401
     const badIngest = await worker.fetch(
