@@ -106,7 +106,7 @@ function openApp(url: string) {
 }
 
 const shownEvent = () => {
-  const id = document.querySelector('.detail-id')
+  const id = screen.queryByText(/^evt_/)
   return id && getComputedStyle(id).visibility !== 'hidden' ? id.textContent : null
 }
 const input = (label: string) => screen.getByLabelText<HTMLInputElement>(label)
@@ -142,10 +142,11 @@ describe('Live Inspector', () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
     const { requests } = stubApi()
     openApp('/')
-    fireEvent.click(await screen.findByLabelText('Auto-refresh'))
+    const autoRefresh = await screen.findByRole('checkbox', { name: 'Auto-refresh' })
+    fireEvent.click(autoRefresh)
     vi.useFakeTimers()
-    fireEvent.click(input('Auto-refresh'))
-    fireEvent.click(input('Auto-refresh'))
+    fireEvent.click(autoRefresh)
+    fireEvent.click(autoRefresh)
     const filter = input('webhook-id')
     filter.focus()
     fireEvent.change(filter, { target: { value: 'half-typed' } })
@@ -174,7 +175,7 @@ describe('Live Inspector', () => {
     release()
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
     expect(shownEvent()).toBe('evt_b')
-    expect(document.querySelector('.event-row-selected')?.textContent).toContain('msg_b')
+    expect(document.querySelector('aside [aria-current=page]')?.textContent).toContain('msg_b')
   })
 
   it('opens a link to a facility, an event and filters, and keeps them on the other page', async () => {
@@ -210,11 +211,11 @@ describe('Live Inspector', () => {
 
   it('does not show a deleted event again on Back', async () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
-    vi.stubGlobal('confirm', () => true)
     stubApi()
     openApp('/?event=evt_a')
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
     fireEvent.click(screen.getByText('Clear Events'))
+    fireEvent.click(await screen.findByText('Delete events'))
     await screen.findByText('No webhook events captured yet.')
     expect(window.location.search).toBe('')
     window.history.back()

@@ -9,10 +9,28 @@ import {
 } from '../../src/api.ts'
 import { clearEvents, fetchAuthStatus, patchConfig, setStoredToken } from './api.ts'
 import { useAppState } from './app-state.tsx'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from './components/ui/alert-dialog.tsx'
+import { Badge } from './components/ui/badge.tsx'
+import { Button } from './components/ui/button.tsx'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card.tsx'
+import { Checkbox } from './components/ui/checkbox.tsx'
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from './components/ui/empty.tsx'
+import { Input } from './components/ui/input.tsx'
+import { Label } from './components/ui/label.tsx'
+import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { EventDetailPane } from './event-detail.tsx'
 import { formatIsoTime, formatRelativeTime } from './format.ts'
 import { authQuery, configQuery, eventsQuery, facilityKey } from './queries.ts'
-import { ErrorBanner, VERDICTS, VerdictBadge } from './report.tsx'
+import { ErrorBanner, StatusBanner, ToneBadge, VERDICTS, VerdictBadge } from './report.tsx'
 import type { InspectorSearch } from './router.tsx'
 
 const AUTO_REFRESH_MS = 3000
@@ -33,7 +51,7 @@ export function InspectorPage() {
   const [{ token, disconnected }] = useAppState()
   const auth = useQuery({ ...authQuery(bin, token), enabled: !disconnected })
 
-  if (auth.isLoading) return <div className="banner banner-info">Checking credentials…</div>
+  if (auth.isLoading) return <StatusBanner>Checking credentials…</StatusBanner>
   if (disconnected || !auth.data?.authorized) return <Login key={bin} bin={bin} />
   return <Facility key={bin} bin={bin} token={token} />
 }
@@ -72,41 +90,40 @@ function Login({ bin }: { bin: string }) {
   }
 
   return (
-    <div className="login-wrapper">
-      <form className="login-card" onSubmit={onSubmit}>
-        <h2 className="card-title">Connect to Facility</h2>
-        <p className="muted">
+    <Card className="mx-auto mt-12 max-w-sm">
+      <CardHeader>
+        <CardTitle>
+          <h2>Connect to Facility</h2>
+        </CardTitle>
+        <CardDescription>
           Your READ_TOKEN is kept strictly in browser sessionStorage and sent only in the
           Authorization header (never in URLs).
-        </p>
-        <label className="field-label">
-          <span>Facility Bin ID</span>
-          <input
-            className="input"
-            name="bin"
-            defaultValue={bin}
-            placeholder="default"
-            autoComplete="off"
-          />
-        </label>
-        <label className="field-label">
-          <span>READ_TOKEN</span>
-          <input
-            className="input"
-            name="token"
-            type="password"
-            defaultValue={token}
-            placeholder="Bearer READ_TOKEN"
-            autoComplete="off"
-          />
-        </label>
-        <ErrorBanner error={login.error} />
-        {login.isPending && <div className="banner banner-info">Checking credentials…</div>}
-        <button type="submit" className="btn btn-primary">
-          Connect
-        </button>
-      </form>
-    </div>
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form className="flex flex-col gap-4" onSubmit={onSubmit}>
+          <Label className="flex-col items-start">
+            Facility Bin ID
+            <Input name="bin" defaultValue={bin} placeholder="default" autoComplete="off" />
+          </Label>
+          <Label className="flex-col items-start">
+            READ_TOKEN
+            <Input
+              name="token"
+              type="password"
+              defaultValue={token}
+              placeholder="Bearer READ_TOKEN"
+              autoComplete="off"
+            />
+          </Label>
+          <ErrorBanner error={login.error} />
+          {login.isPending && <StatusBanner>Checking credentials…</StatusBanner>}
+          <Button type="submit" size="lg">
+            Connect
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
   )
 }
 
@@ -119,21 +136,23 @@ function Facility({ bin, token }: { bin: string; token: string }) {
   })
 
   return (
-    <div className="inspector-root">
+    <div className="flex flex-col gap-4">
       <ChaosBar bin={bin} token={token} />
       <ErrorBanner error={events.error} />
-      {events.isLoading && <div className="banner banner-info">Loading events…</div>}
+      {events.isLoading && <StatusBanner>Loading events…</StatusBanner>}
       <FilterBar bin={bin} token={token} />
-      <div className="split-layout">
-        <aside className="feed-pane">
-          {events.data && (
-            <EventFeed
-              bin={bin}
-              list={events.data}
-              grouped={groupByRetry}
-              nowMs={events.dataUpdatedAt}
-            />
-          )}
+      <div className="grid items-start gap-4 lg:grid-cols-[22rem_minmax(0,1fr)]">
+        <aside>
+          <Card className="max-h-[75vh] gap-0 divide-y overflow-y-auto py-0">
+            {events.data && (
+              <EventFeed
+                bin={bin}
+                list={events.data}
+                grouped={groupByRetry}
+                nowMs={events.dataUpdatedAt}
+              />
+            )}
+          </Card>
         </aside>
         <EventDetailPane bin={bin} token={token} eventId={event} />
       </div>
@@ -176,7 +195,7 @@ function ChaosBar({ bin, token }: { bin: string; token: string }) {
   return (
     <>
       <form
-        className="chaos-bar"
+        className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-card p-3 ring-1 ring-foreground/10"
         // The server validates. The browser would also refuse a delay between two steps of 50 ms.
         noValidate
         onSubmit={(ev) => {
@@ -188,23 +207,19 @@ function ChaosBar({ bin, token }: { bin: string; token: string }) {
           })
         }}
       >
-        <span className="chaos-label">Chaos Controls</span>
-        <label className="inline-field">
-          <span>HTTP</span>
-          <select
-            className="input input-sm"
-            value={status}
-            onChange={(ev) => edit({ status: ev.target.value })}
-          >
+        <span className="font-medium text-amber-400">Chaos Controls</span>
+        <Label>
+          HTTP
+          <NativeSelect value={status} onChange={(ev) => edit({ status: ev.target.value })}>
             {ALLOWED_CHAOS_STATUSES.map((code) => (
-              <option key={code}>{code}</option>
+              <NativeSelectOption key={code}>{code}</NativeSelectOption>
             ))}
-          </select>
-        </label>
-        <label className="inline-field">
-          <span>Delay (ms)</span>
-          <input
-            className="input input-sm input-num"
+          </NativeSelect>
+        </Label>
+        <Label>
+          Delay (ms)
+          <Input
+            className="w-20 tabular-nums"
             type="number"
             min={0}
             max={5000}
@@ -212,28 +227,18 @@ function ChaosBar({ bin, token }: { bin: string; token: string }) {
             value={delay}
             onChange={(ev) => edit({ delay: ev.target.value })}
           />
-        </label>
-        <label className="inline-field checkbox-label">
-          <input
-            type="checkbox"
-            checked={strict}
-            onChange={(ev) => edit({ strict: ev.target.checked })}
-          />
-          <span>Strict 401 on invalid</span>
-        </label>
-        <button type="submit" className="btn btn-sm btn-primary">
-          Apply Chaos
-        </button>
-        <span className="muted small ml-auto">
+        </Label>
+        <Label>
+          <Checkbox checked={strict} onCheckedChange={(checked) => edit({ strict: checked })} />
+          Strict 401 on invalid
+        </Label>
+        <Button type="submit">Apply Chaos</Button>
+        <span className="ml-auto text-muted-foreground">
           {`Bin: ${config.bin_id} · Ring buffer: ${config.max_events} · TTL: ${config.retention_days}d · Keys: ${config.configured_keys.length}`}
         </span>
       </form>
       <ErrorBanner error={apply.error ?? error} />
-      {apply.isSuccess && (
-        <div className="banner banner-info" role="status">
-          Updated chaos settings.
-        </div>
-      )}
+      {apply.isSuccess && <StatusBanner>Updated chaos settings.</StatusBanner>}
     </>
   )
 }
@@ -245,6 +250,7 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
   const setSearch = useSetSearch()
   // Null while the user is not typing: the input then follows the URL.
   const [webhookId, setWebhookId] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState(false)
   const clear = useMutation({
     mutationFn: () => clearEvents(bin, token),
     onSuccess: async () => {
@@ -266,71 +272,84 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
     <>
       <ErrorBanner error={clear.error} />
       <form
-        className="filter-bar"
+        className="flex flex-wrap items-center gap-x-4 gap-y-2"
         onSubmit={(ev) => {
           ev.preventDefault()
           if (webhookId !== null) void setSearch({ webhook_id: webhookId.trim() || undefined })
           setWebhookId(null)
         }}
       >
-        <select
-          className="input input-sm"
+        <NativeSelect
           aria-label="Verdict"
           value={verdict ?? ''}
           onChange={(ev) =>
             void setSearch({ verdict: VERDICTS.find((value) => value === ev.target.value) })
           }
         >
-          <option value="">All verdicts</option>
+          <NativeSelectOption value="">All verdicts</NativeSelectOption>
           {VERDICTS.map((value) => (
-            <option key={value}>{value}</option>
+            <NativeSelectOption key={value}>{value}</NativeSelectOption>
           ))}
-        </select>
-        <input
-          className="input input-sm"
-          aria-label="webhook-id"
-          placeholder="Filter webhook-id…"
-          value={webhookId ?? webhook_id ?? ''}
-          onChange={(ev) => setWebhookId(ev.target.value)}
-        />
-        <button type="submit" className="btn btn-sm">
-          Filter
-        </button>
-        <label className="inline-field checkbox-label">
-          <input
-            type="checkbox"
+        </NativeSelect>
+        <div className="flex gap-2">
+          <Input
+            className="w-52"
+            aria-label="webhook-id"
+            placeholder="Filter webhook-id…"
+            value={webhookId ?? webhook_id ?? ''}
+            onChange={(ev) => setWebhookId(ev.target.value)}
+          />
+          <Button type="submit" variant="outline">
+            Filter
+          </Button>
+        </div>
+        <Label>
+          <Checkbox
             checked={groupByRetry}
-            onChange={(ev) => patchState({ groupByRetry: ev.target.checked })}
+            onCheckedChange={(checked) => patchState({ groupByRetry: checked })}
           />
-          <span>Group retries</span>
-        </label>
-        <label className="inline-field checkbox-label">
-          <input
-            type="checkbox"
+          Group retries
+        </Label>
+        <Label>
+          <Checkbox
             checked={autoRefresh}
-            onChange={(ev) => patchState({ autoRefresh: ev.target.checked })}
+            onCheckedChange={(checked) => patchState({ autoRefresh: checked })}
           />
-          <span>Auto-refresh</span>
-        </label>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })}
-        >
-          Refresh
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-danger"
-          onClick={() => {
-            if (window.confirm(`Delete all stored events in bin "${bin}"?`)) clear.mutate()
-          }}
-        >
-          Clear Events
-        </button>
-        <button type="button" className="btn btn-sm ml-auto" onClick={disconnect}>
-          Disconnect
-        </button>
+          Auto-refresh
+        </Label>
+        <div className="flex flex-1 gap-2">
+          <Button
+            variant="outline"
+            onClick={() => void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })}
+          >
+            Refresh
+          </Button>
+          <AlertDialog open={confirming} onOpenChange={setConfirming}>
+            <AlertDialogTrigger render={<Button variant="destructive" />}>
+              Clear Events
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{`Delete all stored events in bin "${bin}"?`}</AlertDialogTitle>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  variant="destructive"
+                  onClick={() => {
+                    setConfirming(false)
+                    clear.mutate()
+                  }}
+                >
+                  Delete events
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+          <Button variant="outline" className="ml-auto" onClick={disconnect}>
+            Disconnect
+          </Button>
+        </div>
       </form>
     </>
   )
@@ -343,26 +362,23 @@ function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
       to="/"
       search={(prev: InspectorSearch) => ({ ...prev, event: ev.event_id })}
       resetScroll={false}
-      className="event-row"
-      activeProps={{ className: 'event-row-selected' }}
+      className="block space-y-1 px-3 py-2.5 outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:bg-muted"
     >
-      <div className="event-row-top">
+      <div className="flex flex-wrap items-center gap-1.5">
         <VerdictBadge verdict={ev.sig_status} />
-        <span className="status-pill mono">{ev.response_status}</span>
+        <Badge variant="outline">{ev.response_status}</Badge>
         {ev.retry && ev.retry.total_attempts > 1 && (
-          <span
-            className={ev.retry.stale_timestamp_reused ? 'badge badge-warn' : 'badge badge-outline'}
-          >
+          <ToneBadge tone={ev.retry.stale_timestamp_reused ? 'warn' : 'neutral'}>
             {`retry ${ev.retry.attempt_number}/${ev.retry.total_attempts}${ev.retry.stale_timestamp_reused ? ' (stale ts)' : ''}`}
-          </span>
+          </ToneBadge>
         )}
-        {ev.hint_count > 0 && <span className="badge badge-hint">{`${ev.hint_count} hint`}</span>}
-        <span className="muted small ml-auto" title={formatIsoTime(ev.received_at)}>
+        {ev.hint_count > 0 && <ToneBadge tone="hint">{`${ev.hint_count} hint`}</ToneBadge>}
+        <span className="ml-auto text-muted-foreground" title={formatIsoTime(ev.received_at)}>
           {formatRelativeTime(ev.received_at, nowMs)}
         </span>
       </div>
-      <div className="event-row-mid mono">{ev.webhook_id ?? '(no webhook-id)'}</div>
-      <div className="event-row-bot muted small">
+      <div className="truncate font-mono">{ev.webhook_id ?? '(no webhook-id)'}</div>
+      <div className="flex flex-wrap gap-x-2 text-muted-foreground tabular-nums">
         <span>{`#${ev.seq}`}</span>
         <span>{`skew ${skew === null ? 'n/a' : `${skew >= 0 ? '+' : ''}${skew.toFixed(1)}s`}`}</span>
         <span>{`${ev.body_bytes} B`}</span>
@@ -384,40 +400,40 @@ function EventFeed(props: {
 
   if (list.events.length === 0) {
     return (
-      <div className="event-list">
-        <div className="empty-state">
-          <p>No webhook events captured yet.</p>
-          <p className="muted small">
+      <Empty>
+        <EmptyHeader>
+          <EmptyTitle>No webhook events captured yet.</EmptyTitle>
+          <EmptyDescription>
             {`POST a Standard Webhooks event to /in/${bin === 'default' ? '' : `${bin}/`}<INGEST_TOKEN>.`}
-          </p>
-        </div>
-      </div>
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
     )
   }
-  if (!grouped) return <div className="event-list">{list.events.map(row)}</div>
+  if (!grouped) return list.events.map(row)
 
   const groups = Map.groupBy(list.events, (ev) => ev.webhook_id)
   const ungrouped = groups.get(null) ?? []
   groups.delete(null)
   return (
-    <div className="event-list">
+    <>
       {[...groups].map(([webhookId, events]) => {
         const stale = list.retry_chains.find(
           (chain) => chain.webhook_id === webhookId,
         )?.has_stale_timestamp_reuse
         return (
-          <div key={webhookId} className="retry-group">
-            <div className="retry-group-header">
-              <code className="mono small">{webhookId}</code>
-              <span className={stale ? 'badge badge-warn' : 'badge badge-outline'}>
+          <div key={webhookId} className="divide-y">
+            <div className="flex items-center justify-between gap-2 bg-background px-3 py-1.5">
+              <code className="truncate">{webhookId}</code>
+              <ToneBadge tone={stale ? 'warn' : 'neutral'}>
                 {`${events.length} attempt${events.length === 1 ? '' : 's'}${stale ? ' · stale ts reused' : ''}`}
-              </span>
+              </ToneBadge>
             </div>
             {events.map(row)}
           </div>
         )
       })}
       {ungrouped.map(row)}
-    </div>
+    </>
   )
 }

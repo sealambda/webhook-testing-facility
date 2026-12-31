@@ -63,9 +63,13 @@ flowchart LR
   facility, the event and the filters in the URL, and TanStack Query, which
   polls and caches `/api/*`. Everything is bundled, with zero external CDNs. The
   read token lives only in `sessionStorage` and the signing secrets of the
-  playground only in memory; neither is ever in a URL. Vite's dev server does
-  not send `web/public/_headers`, so check a change to the Content Security
-  Policy with `pnpm run build && pnpm exec wrangler dev`.
+  playground only in memory; neither is ever in a URL. The look is Tailwind with
+  [shadcn/ui](https://ui.shadcn.com) components, preset `b6t6A7bOs`, which
+  `pnpm dlx shadcn@latest add` copies into `web/src/components/ui/`. The Content
+  Security Policy blocks a component that injects a `<style>` element, such as
+  the shadcn Select and ScrollArea, so the page uses Native Select. Vite's dev
+  server does not send `web/public/_headers`, so check a new component or a
+  change to the policy with `pnpm run build && pnpm exec wrangler dev`.
 
 ## Storage Lifecycle & PITR Note
 

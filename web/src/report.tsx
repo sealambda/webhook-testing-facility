@@ -1,32 +1,67 @@
 import type { ReactNode } from 'react'
 import type { Diagnostic, Verdict, VerificationResult } from '../../src/verify/types.ts'
+import { Alert, AlertDescription, AlertTitle } from './components/ui/alert.tsx'
+import { Badge } from './components/ui/badge.tsx'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from './components/ui/table.tsx'
 
-const VERDICT_BADGES: Record<Verdict, { className: string; label: string }> = {
-  VALID: { className: 'badge badge-valid', label: 'VALID' },
-  VALID_WITH_WARNINGS: { className: 'badge badge-warn', label: 'WARN' },
-  INVALID: { className: 'badge badge-invalid', label: 'INVALID' },
-  UNVERIFIED_NO_KEYS: { className: 'badge badge-neutral', label: 'UNVERIFIED' },
+/** The preset has a token for errors only, so the other states use the palette of Tailwind. */
+const TONES = {
+  ok: 'border-emerald-400/30 bg-emerald-400/10 text-emerald-400',
+  warn: 'border-amber-400/30 bg-amber-400/10 text-amber-400',
+  bad: 'border-destructive/30 bg-destructive/10 text-destructive',
+  hint: 'border-sky-400/30 bg-sky-400/10 text-sky-400',
+  neutral: '',
+}
+
+export function ToneBadge({ tone, children }: { tone: keyof typeof TONES; children: ReactNode }) {
+  return (
+    <Badge variant="secondary" className={TONES[tone]}>
+      {children}
+    </Badge>
+  )
+}
+
+const VERDICT_BADGES: Record<Verdict, { tone: keyof typeof TONES; label: string }> = {
+  VALID: { tone: 'ok', label: 'VALID' },
+  VALID_WITH_WARNINGS: { tone: 'warn', label: 'WARN' },
+  INVALID: { tone: 'bad', label: 'INVALID' },
+  UNVERIFIED_NO_KEYS: { tone: 'neutral', label: 'UNVERIFIED' },
 }
 
 export const VERDICTS = Object.keys(VERDICT_BADGES) as Verdict[]
 
 export function VerdictBadge({ verdict }: { verdict: Verdict }) {
-  const { className, label } = VERDICT_BADGES[verdict]
-  return <span className={className}>{label}</span>
+  const { tone, label } = VERDICT_BADGES[verdict]
+  return <ToneBadge tone={tone}>{label}</ToneBadge>
 }
 
 export function ErrorBanner({ error }: { error: Error | null }) {
   return error ? (
-    <div className="banner banner-error" role="alert">
-      {error.message}
-    </div>
+    <Alert variant="destructive">
+      <AlertDescription>{error.message}</AlertDescription>
+    </Alert>
   ) : null
+}
+
+export function StatusBanner({ children }: { children: ReactNode }) {
+  return (
+    <Alert role="status">
+      <AlertDescription>{children}</AlertDescription>
+    </Alert>
+  )
 }
 
 export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="panel-section">
-      <h4 className="section-title">{title}</h4>
+    <section className="flex flex-col gap-2">
+      <h2 className="text-sm font-medium">{title}</h2>
       {children}
     </section>
   )
@@ -34,50 +69,52 @@ export function Section({ title, children }: { title: string; children: ReactNod
 
 export function DataTable({ head, children }: { head: string[]; children: ReactNode }) {
   return (
-    <table className="data-table">
-      <thead>
-        <tr>
+    <Table>
+      <TableHeader>
+        <TableRow>
           {head.map((name) => (
-            <th key={name}>{name}</th>
+            <TableHead key={name} className="h-8 text-muted-foreground">
+              {name}
+            </TableHead>
           ))}
-        </tr>
-      </thead>
-      <tbody>{children}</tbody>
-    </table>
+        </TableRow>
+      </TableHeader>
+      <TableBody>{children}</TableBody>
+    </Table>
   )
 }
 
-const SEVERITY_CLASSES: Record<Diagnostic['severity'], string> = {
-  ERROR: 'diag-item diag-error',
-  WARN: 'diag-item diag-warn',
-  HINT: 'diag-item diag-hint',
+const SEVERITY_TONES: Record<Diagnostic['severity'], string> = {
+  ERROR: TONES.bad,
+  WARN: TONES.warn,
+  HINT: TONES.hint,
 }
 
 function DiagnosticList({ title, items }: { title: string; items: Diagnostic[] }) {
   if (items.length === 0) return null
   return (
     <Section title={title}>
-      <div className="diag-list">
-        {items.map((diag, index) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: a code can occur twice, and the order is fixed
-          <div key={index} className={SEVERITY_CLASSES[diag.severity]}>
-            <div className="diag-header">
-              <span className="diag-severity">{diag.severity}</span>
-              <code className="diag-code">{diag.code}</code>
-            </div>
-            <p className="diag-message">{diag.message}</p>
+      {items.map((diag, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a code can occur twice, and the order is fixed
+        <Alert key={index} role="note" className={SEVERITY_TONES[diag.severity]}>
+          <AlertTitle className="flex flex-wrap gap-x-2">
+            {diag.severity}
+            <code className="break-all">{diag.code}</code>
+          </AlertTitle>
+          <AlertDescription className="text-foreground">
+            {diag.message}
             {diag.details && Object.keys(diag.details).length > 0 && (
-              <div className="diag-meta">
+              <div className="mt-1 flex flex-wrap gap-1.5">
                 {Object.entries(diag.details).map(([key, value]) => (
-                  <span key={key} className="meta-chip">
+                  <code key={key} className="rounded-sm bg-background/60 px-1.5 break-all">
                     {`${key}=${String(value)}`}
-                  </span>
+                  </code>
                 ))}
               </div>
             )}
-          </div>
-        ))}
-      </div>
+          </AlertDescription>
+        </Alert>
+      ))}
     </Section>
   )
 }
@@ -87,18 +124,12 @@ function formatSkew(seconds: number | null): string {
   return `${seconds > 0 ? '+' : ''}${seconds.toFixed(1)}s`
 }
 
-function SkewCard(props: {
-  label: string
-  value: string
-  status: string
-  statusClass?: string
-  mono?: boolean
-}) {
+function Skew(props: { label: string; value: string; status: string; tone?: string | undefined }) {
   return (
-    <div className="skew-card">
-      <div className="skew-label">{props.label}</div>
-      <div className={props.mono ? 'skew-value mono' : 'skew-value'}>{props.value}</div>
-      <div className={`skew-status ${props.statusClass ?? ''}`}>{props.status}</div>
+    <div>
+      <dt className="text-muted-foreground">{props.label}</dt>
+      <dd className="text-lg font-medium tabular-nums">{props.value}</dd>
+      <dd className={props.tone ?? 'text-muted-foreground'}>{props.status}</dd>
     </div>
   )
 }
@@ -107,8 +138,8 @@ function SkewSection({ skew }: { skew: VerificationResult['skew'] }) {
   const { arrivalWithinTolerance: arrival, liveWithinTolerance: live, toleranceSeconds } = skew
   return (
     <Section title="Dual-Clock Timestamp Skew">
-      <div className="skew-grid">
-        <SkewCard
+      <dl className="grid gap-4 sm:grid-cols-3">
+        <Skew
           label="Arrival Skew (Authoritative)"
           value={formatSkew(skew.arrivalSkewSeconds)}
           status={
@@ -116,9 +147,9 @@ function SkewSection({ skew }: { skew: VerificationResult['skew'] }) {
               ? 'No valid timestamp'
               : `${arrival ? 'Within' : 'Outside'} ±${toleranceSeconds}s`
           }
-          statusClass={arrival === null ? '' : arrival ? 'status-ok' : 'status-bad'}
+          tone={arrival === null ? undefined : arrival ? 'text-emerald-400' : 'text-destructive'}
         />
-        <SkewCard
+        <Skew
           label="Live / Replay Skew"
           value={formatSkew(skew.liveSkewSeconds)}
           status={
@@ -128,9 +159,9 @@ function SkewSection({ skew }: { skew: VerificationResult['skew'] }) {
                 ? `Fresh for replay (±${toleranceSeconds}s)`
                 : 'Stale for strict replay receivers'
           }
-          statusClass={live === null ? '' : live ? 'status-ok' : 'status-warn'}
+          tone={live === null ? undefined : live ? 'text-emerald-400' : 'text-amber-400'}
         />
-        <SkewCard
+        <Skew
           label="Parsed Unix Seconds"
           value={skew.timestampSeconds === null ? 'invalid' : String(skew.timestampSeconds)}
           status={
@@ -138,23 +169,22 @@ function SkewSection({ skew }: { skew: VerificationResult['skew'] }) {
               ? 'Header missing or non-integer'
               : new Date(skew.timestampSeconds * 1000).toISOString()
           }
-          mono
         />
-      </div>
+      </dl>
     </Section>
   )
 }
 
 export function VerificationReport({ result }: { result: VerificationResult }) {
   return (
-    <div className="report-stack">
-      <div className="report-summary">
-        <span className={VERDICT_BADGES[result.verdict].className}>{result.verdict}</span>
-        <span className="badge badge-outline">{`Rotation: ${result.rotationState}`}</span>
-        <span className="badge badge-outline">{`Tokens: ${result.tokens.length}`}</span>
-        <span className="badge badge-outline">
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-wrap gap-1.5">
+        <ToneBadge tone={VERDICT_BADGES[result.verdict].tone}>{result.verdict}</ToneBadge>
+        <Badge variant="outline">{`Rotation: ${result.rotationState}`}</Badge>
+        <Badge variant="outline">{`Tokens: ${result.tokens.length}`}</Badge>
+        <Badge variant="outline">
           {`Usable keys: ${result.keys.filter((key) => key.valid).length}/${result.keys.length}`}
-        </span>
+        </Badge>
       </div>
 
       <DiagnosticList title="Root-Cause Diagnostic Hints" items={result.hints} />
@@ -163,21 +193,23 @@ export function VerificationReport({ result }: { result: VerificationResult }) {
 
       <Section title="Signature × Key Verification Matrix">
         {result.matrix.length === 0 ? (
-          <p className="muted">No (v1 token × valid local key) pairs were evaluated.</p>
+          <p className="text-muted-foreground">
+            No (v1 token × valid local key) pairs were evaluated.
+          </p>
         ) : (
           <DataTable head={['Token', 'Local Key', 'Key Status', 'Result']}>
             {result.matrix.map((cell, index) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: two keys can share an id, and the order is fixed
-              <tr key={index}>
-                <td className="mono">{`#${cell.tokenIndex} (${cell.tokenVersion})`}</td>
-                <td className="mono">{cell.keyId}</td>
-                <td>{cell.keyStatus}</td>
-                <td>
-                  <span className={cell.matched ? 'badge badge-valid' : 'badge badge-invalid'}>
+              <TableRow key={index}>
+                <TableCell className="font-mono">{`#${cell.tokenIndex} (${cell.tokenVersion})`}</TableCell>
+                <TableCell className="font-mono">{cell.keyId}</TableCell>
+                <TableCell>{cell.keyStatus}</TableCell>
+                <TableCell>
+                  <ToneBadge tone={cell.matched ? 'ok' : 'bad'}>
                     {cell.matched ? 'MATCH' : cell.reason ? `NO (${cell.reason})` : 'NO MATCH'}
-                  </span>
-                </td>
-              </tr>
+                  </ToneBadge>
+                </TableCell>
+              </TableRow>
             ))}
           </DataTable>
         )}
@@ -187,13 +219,17 @@ export function VerificationReport({ result }: { result: VerificationResult }) {
         <Section title="Parsed Signature Tokens">
           <DataTable head={['#', 'Version', 'Supported', 'Base64', 'Value']}>
             {result.tokens.map((token) => (
-              <tr key={token.index}>
-                <td>{token.index}</td>
-                <td className="mono">{token.version || '(none)'}</td>
-                <td>{token.supported ? 'yes' : 'skipped'}</td>
-                <td>{token.supported ? (token.validBase64 ? 'valid' : 'invalid') : 'n/a'}</td>
-                <td className="mono break-all">{token.value || token.raw}</td>
-              </tr>
+              <TableRow key={token.index}>
+                <TableCell>{token.index}</TableCell>
+                <TableCell className="font-mono">{token.version || '(none)'}</TableCell>
+                <TableCell>{token.supported ? 'yes' : 'skipped'}</TableCell>
+                <TableCell>
+                  {token.supported ? (token.validBase64 ? 'valid' : 'invalid') : 'n/a'}
+                </TableCell>
+                <TableCell className="min-w-24 font-mono break-all whitespace-normal">
+                  {token.value || token.raw}
+                </TableCell>
+              </TableRow>
             ))}
           </DataTable>
         </Section>

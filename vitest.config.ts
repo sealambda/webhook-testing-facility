@@ -24,6 +24,7 @@ export default defineConfig({
         },
       },
       {
+        resolve: { alias: { '@': `${import.meta.dirname}/web/src` } },
         test: {
           name: 'web',
           environment: 'jsdom',

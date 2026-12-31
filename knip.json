@@ -1,5 +1,6 @@
 {
   "$schema": "./node_modules/knip/schema.json",
   "entry": ["src/verify/index.ts"],
-  "project": ["src/**/*.ts", "web/src/**/*.{ts,tsx}", "test/**/*.ts"]
+  "project": ["src/**/*.ts", "web/src/**/*.{ts,tsx}", "web/*.css", "test/**/*.ts"],
+  "ignoreIssues": { "web/src/components/ui/**": ["exports"] }
 }

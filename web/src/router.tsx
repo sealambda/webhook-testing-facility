@@ -1,6 +1,8 @@
 import { createRootRoute, createRoute, createRouter, Link, Outlet } from '@tanstack/react-router'
 import type { Verdict } from '../../src/verify/types.ts'
 import { AppStateProvider } from './app-state.tsx'
+import { buttonVariants } from './components/ui/button.tsx'
+import { Empty, EmptyDescription } from './components/ui/empty.tsx'
 import { InspectorPage } from './inspector.tsx'
 import { PlaygroundPage } from './playground.tsx'
 import { VERDICTS } from './report.tsx'
@@ -26,24 +28,30 @@ function validateSearch(raw: Record<string, unknown>): InspectorSearch {
 function Layout() {
   // `search` keeps the facility, the event and the filters while the other page is open.
   const tab = {
-    className: 'top-tab',
-    activeProps: { className: 'top-tab-active' },
+    className: buttonVariants({
+      variant: 'ghost',
+      size: 'lg',
+      className:
+        'text-muted-foreground aria-[current=page]:bg-muted aria-[current=page]:text-foreground',
+    }),
     activeOptions: { exact: true, includeSearch: false },
     search: true,
   } as const
   return (
     <AppStateProvider>
-      <header className="app-header">
-        <div className="brand">
-          <span className="brand-mark">WTF</span>
-          <div>
-            <div className="brand-title">Webhook Testing Facility</div>
-            <div className="brand-sub">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b bg-card px-5 py-3">
+        <div className="flex items-center gap-3">
+          <span className="rounded-md bg-primary px-2 py-1 font-mono text-sm font-semibold text-primary-foreground">
+            WTF
+          </span>
+          <div className="text-xs/relaxed">
+            <div className="text-sm font-medium">Webhook Testing Facility</div>
+            <div className="text-muted-foreground">
               Standard Webhooks Diagnostic Inspector · Cloudflare Workers + SQLite DO
             </div>
           </div>
         </div>
-        <nav className="top-tabs">
+        <nav className="flex flex-wrap gap-1">
           <Link to="/" {...tab}>
             Live Inspector
           </Link>
@@ -52,7 +60,7 @@ function Layout() {
           </Link>
         </nav>
       </header>
-      <main className="app-main">
+      <main className="mx-auto max-w-screen-2xl px-5 py-4 text-xs/relaxed">
         <Outlet />
       </main>
     </AppStateProvider>
@@ -62,7 +70,11 @@ function Layout() {
 const rootRoute = createRootRoute({
   validateSearch,
   component: Layout,
-  notFoundComponent: () => <p className="empty-state">Page not found.</p>,
+  notFoundComponent: () => (
+    <Empty>
+      <EmptyDescription>Page not found.</EmptyDescription>
+    </Empty>
+  ),
 })
 
 const routeTree = rootRoute.addChildren([

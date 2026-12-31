@@ -60,7 +60,9 @@ describe('Inspector UI safety & offline Paste & Diagnose', () => {
     }
 
     const webSrcDir = join(process.cwd(), 'web', 'src')
-    const files = readdirSync(webSrcDir).filter((f) => /\.tsx?$/.test(f) && !f.includes('.test.'))
+    const files = readdirSync(webSrcDir, { encoding: 'utf8', recursive: true }).filter(
+      (f) => /\.tsx?$/.test(f) && !f.includes('.test.'),
+    )
     expect(files.length).toBeGreaterThanOrEqual(5)
     for (const file of files) {
       const content = readFileSync(join(webSrcDir, file), 'utf8')
