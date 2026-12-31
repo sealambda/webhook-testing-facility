@@ -53,6 +53,7 @@ webhook-testing-facility/
 │       ├── engine.ts       # Strict Standard Webhooks check, rotation matrix, dual-clock skew
 │       ├── hints.ts        # Post-failure read-only heuristic probes
 │       └── vectors.test.ts # Deterministic 14-vector test suite (TV-01 .. TV-14)
+├── index.html              # Entry of the inspector page, at the root because Vite looks there
 ├── web/                    # Phase 1: static inspector UI + Paste & Diagnose playground
 └── test/                   # Worker + DO integration tests
 

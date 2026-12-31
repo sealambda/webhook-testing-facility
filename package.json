@@ -11,9 +11,9 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "dev": "wrangler dev",
-    "build": "node scripts/build-web.ts",
-    "deploy": "wrangler deploy",
+    "dev": "vite",
+    "build": "vite build",
+    "deploy": "pnpm run build && wrangler deploy",
     "cf-typegen": "wrangler types --env-file /dev/null",
     "typecheck": "pnpm run cf-typegen && tsc && tsc -p tsconfig.web.json && tsc -p tsconfig.node.json",
     "lint": "biome check --error-on-warnings .",
@@ -40,9 +40,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
+    "@cloudflare/vite-plugin": "^1.72.4",
     "@cloudflare/vitest-plugin": "^1.13.2",
     "@types/node": "^26.6.12",
-    "esbuild": "^0.28.2",
     "knip": "^6.58.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",

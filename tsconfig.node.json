@@ -4,5 +4,5 @@
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
-  "include": ["scripts/**/*.ts", "*.config.ts", "src/verify/**/*.test.ts", "web/src/**/*.test.ts"]
+  "include": ["*.config.ts", "src/verify/**/*.test.ts", "web/src/**/*.test.ts"]
 }

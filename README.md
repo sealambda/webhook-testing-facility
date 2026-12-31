@@ -152,7 +152,7 @@ pnpm run dev
 
 | Command              | What it does                                                                                       |
 | -------------------- | -------------------------------------------------------------------------------------------------- |
-| `pnpm run dev`       | Builds the inspector and starts the Worker locally; rebuilds on a change                           |
+| `pnpm run dev`       | Starts the Worker and the inspector locally with Vite, and reloads on a change                     |
 | `pnpm run check`     | Everything below; CI and the pre-push hook run it                                                  |
 | `pnpm run typecheck` | Generates the types of the bindings, then checks the Worker, the browser code and the Node.js code |
 | `pnpm run lint`      | Biome: format, lint and the security rules of [SECURITY.md](SECURITY.md)                           |

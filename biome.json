@@ -37,7 +37,7 @@
       "linter": { "rules": { "suspicious": { "noConsole": "error" } } }
     },
     {
-      "includes": ["src/verify/**", "!**/*.test.ts"],
+      "includes": ["src/verify/**", "web/src/**", "!**/*.test.ts"],
       "linter": { "rules": { "correctness": { "noNodejsModules": "error" } } }
     },
     {

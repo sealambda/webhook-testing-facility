@@ -57,9 +57,10 @@ flowchart LR
 - **`src/api.ts` (API Contract):** The response types of `/api/*`. The Worker
   and the inspector import the same file, so a changed field fails the type
   check on both sides.
-- **`web/` (Static Inspector SPA):** Built with `esbuild` into `dist/web/` with
-  zero external CDNs or runtime dependencies. Tokens live only in
-  `sessionStorage`, never in URLs.
+- **`index.html` and `web/` (Static Inspector SPA):** Vite builds the page into
+  `dist/client/` and the Worker into `dist/worker/`, and `wrangler deploy`
+  uploads both. There are zero external CDNs or runtime dependencies. Tokens
+  live only in `sessionStorage`, never in URLs.
 
 ## Storage Lifecycle & PITR Note
 

@@ -1,4 +1,11 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>sealambda/.github"]
+  "extends": ["github>sealambda/.github"],
+  "packageRules": [
+    {
+      "description": "Version 2 reads only cloudflare.config.ts of the cf CLI. The deploy button asks for the secrets only in a Wrangler project.",
+      "matchPackageNames": ["@cloudflare/vite-plugin"],
+      "allowedVersions": "<2"
+    }
+  ]
 }
