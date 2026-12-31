@@ -77,13 +77,15 @@ export function fetchEvents(
   token: string,
   filters: {
     limit?: number | undefined
-    webhookId?: string | undefined
+    sinceSeq?: number | undefined
+    webhookIdContains?: string | undefined
     sigStatus?: string | undefined
   } = {},
 ): Promise<ListEventsResponse> {
   const params = new URLSearchParams()
   params.set('limit', String(filters.limit ?? 100))
-  if (filters.webhookId) params.set('webhook_id', filters.webhookId)
+  if (filters.sinceSeq !== undefined) params.set('since_seq', String(filters.sinceSeq))
+  if (filters.webhookIdContains) params.set('webhook_id_contains', filters.webhookIdContains)
   if (filters.sigStatus) params.set('sig_status', filters.sigStatus)
   return apiFetch<ListEventsResponse>(`${apiPrefix(binId)}/events?${params.toString()}`, token)
 }

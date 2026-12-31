@@ -1,6 +1,6 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider } from '@tanstack/react-router'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EventDetail, EventSummary, FacilityConfigResponse } from '../../src/api.ts'
 import { encodeUtf8, verifyWebhook } from '../../src/verify/index.ts'
@@ -23,6 +23,7 @@ const summary = (id: string, seq: number): EventSummary => ({
   rotation_state: 'NONE',
   arrival_skew_seconds: 0,
   hint_count: 0,
+  cause: 'MISSING_WEBHOOK_ID',
   enc_mode: 'none',
   retry: null,
 })
@@ -61,7 +62,10 @@ const config: FacilityConfigResponse = {
 function stubApi({ access = false } = {}) {
   const requests: string[] = []
   let cleared = false
+  let received = 2
+  let chaos = {}
   const held = new Map<string, Promise<void>>()
+  let slowList: Promise<void> | undefined
   const fetchStub = vi.fn(async (path: string, init: RequestInit) => {
     requests.push(path)
     const url = new URL(path, 'https://wtf.test')
@@ -72,11 +76,17 @@ function stubApi({ access = false } = {}) {
       return Response.json({ authorized, auth_method })
     }
     if (!authorized) return Response.json({ message: 'Unauthorized.' }, { status: 401 })
-    if (url.pathname.endsWith('/config')) return Response.json(config)
+    if (url.pathname.endsWith('/config')) {
+      if (init.method === 'PATCH') chaos = { ...chaos, ...JSON.parse(String(init.body)) }
+      return Response.json({ ...config, ...chaos })
+    }
     if (url.pathname.endsWith('/events')) {
       if (init.method === 'DELETE') cleared = true
-      const events = cleared ? [] : [summary('b', 2), summary('a', 1)]
-      return Response.json({ events, retry_chains: [] })
+      const all = [summary('c', 3), summary('b', 2), summary('a', 1)].slice(3 - received)
+      const part = url.searchParams.get('webhook_id_contains') ?? ''
+      const events = cleared ? [] : all.filter((ev) => ev.webhook_id?.includes(part))
+      if (!url.searchParams.has('since_seq')) await slowList
+      return Response.json({ events, retry_chains: [], latest_seq: cleared ? 0 : received })
     }
     const id = url.pathname.split('/evt_')[1] ?? ''
     await held.get(id)
@@ -88,6 +98,14 @@ function stubApi({ access = false } = {}) {
   vi.stubGlobal('fetch', fetchStub)
   return {
     requests,
+    receive() {
+      received += 1
+    },
+    holdList() {
+      const { promise, resolve } = Promise.withResolvers<void>()
+      slowList = promise
+      return resolve
+    },
     hold(id: string) {
       const { promise, resolve } = Promise.withResolvers<void>()
       held.set(id, promise)
@@ -109,6 +127,8 @@ const shownEvent = () => {
   const id = screen.queryByText(/^evt_/)
   return id && getComputedStyle(id).visibility !== 'hidden' ? id.textContent : null
 }
+const inFeed = (text: string) =>
+  within(document.querySelector('aside') ?? document.body).getByText(text)
 const input = (label: string) => screen.getByLabelText<HTMLInputElement>(label)
 
 beforeEach(() => {
@@ -140,25 +160,90 @@ describe('Live Inspector', () => {
 
   it('keeps unfinished input through an automatic refresh', async () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
-    const { requests } = stubApi()
+    const { requests, receive } = stubApi()
     openApp('/')
-    const autoRefresh = await screen.findByRole('checkbox', { name: 'Auto-refresh' })
+    fireEvent.click(await screen.findByText('Chaos Controls'))
+    const autoRefresh = await screen.findByRole('checkbox', { name: 'Auto-refresh', checked: true })
     fireEvent.click(autoRefresh)
     vi.useFakeTimers()
-    fireEvent.click(autoRefresh)
     fireEvent.click(autoRefresh)
     const filter = input('webhook-id')
     filter.focus()
     fireEvent.change(filter, { target: { value: 'half-typed' } })
     fireEvent.change(input('Delay (ms)'), { target: { value: '125' } })
 
-    const before = requests.filter((path) => path.includes('/events?')).length
+    const before = requests.length
     await act(() => vi.advanceTimersByTimeAsync(6_500))
-    expect(requests.filter((path) => path.includes('/events?')).length).toBe(before + 2)
+    const polls = requests.slice(before)
+    expect(polls.length).toBeGreaterThanOrEqual(2)
+    // Without a new event, only the cheap request.
+    expect(new Set(polls)).toEqual(new Set(['/api/events?limit=1&since_seq=2']))
+
+    receive()
+    await act(() => vi.advanceTimersByTimeAsync(3_500))
+    inFeed('msg_c')
     expect(input('webhook-id')).toBe(filter)
     expect(filter.value).toBe('half-typed')
     expect(document.activeElement).toBe(filter)
     expect(input('Delay (ms)').value).toBe('125')
+  })
+
+  it('shows a new webhook without any click', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { receive } = stubApi()
+    openApp('/')
+    await screen.findByText('msg_b')
+    expect(screen.queryByText('msg_c')).toBeNull()
+    receive()
+    await screen.findByText('msg_c', {}, { timeout: 4_000 })
+  })
+
+  it('lets a reload finish that is slower than the polls', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { requests, receive, holdList } = stubApi()
+    openApp('/')
+    const autoRefresh = await screen.findByRole('checkbox', { name: 'Auto-refresh' })
+    await screen.findByText('msg_b')
+    fireEvent.click(autoRefresh)
+    vi.useFakeTimers()
+    fireEvent.click(autoRefresh)
+    const release = holdList()
+    receive()
+    await act(() => vi.advanceTimersByTimeAsync(10_000))
+    expect(requests.filter((path) => path === '/api/events?limit=100')).toHaveLength(2)
+    release()
+    await act(() => vi.advanceTimersByTimeAsync(10))
+    inFeed('msg_c')
+  })
+
+  it('tells a filter without a match from an empty bin', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi()
+    openApp('/?webhook_id=zzz')
+    await screen.findByText('No events match the filters.')
+    expect(screen.queryByText('No webhook events captured yet.')).toBeNull()
+    fireEvent.click(inFeed('Show all events'))
+    await screen.findByText('msg_a')
+    expect(window.location.search).toBe('')
+    expect(screen.queryByText('Show all events')).toBeNull()
+  })
+
+  it('warns while chaos is active, and resets it', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi()
+    openApp('/')
+    fireEvent.click(await screen.findByText('Chaos Controls'))
+    expect(screen.queryByText('Chaos active.')).toBeNull()
+    fireEvent.change(input('HTTP'), { target: { value: '503' } })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Strict 401 on invalid' }))
+    fireEvent.click(screen.getByText('Apply Chaos'))
+    await screen.findByText('Chaos active.')
+    screen.getByText('Senders get HTTP 503, or 401 if the signature is invalid.')
+    expect(screen.queryByText('Apply Chaos')).toBeNull()
+    fireEvent.click(screen.getByText('Reset'))
+    // The strict mode stays, because it can be the default of the facility.
+    await screen.findByText('Senders get HTTP 200, or 401 if the signature is invalid.')
+    expect(screen.queryByText('Chaos active.')).toBeNull()
   })
 
   it('never shows the details of another event than the selected one', async () => {
@@ -167,10 +252,10 @@ describe('Live Inspector', () => {
     openApp('/')
     fireEvent.click(await screen.findByText('msg_b'))
     await waitFor(() => expect(shownEvent()).toBe('evt_b'))
-    fireEvent.click(screen.getByText('msg_a'))
+    fireEvent.click(inFeed('msg_a'))
     await screen.findByText('Loading event…')
     expect(shownEvent()).toBeNull()
-    fireEvent.click(screen.getByText('msg_b'))
+    fireEvent.click(inFeed('msg_b'))
     await waitFor(() => expect(shownEvent()).toBe('evt_b'))
     release()
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
@@ -187,12 +272,12 @@ describe('Live Inspector', () => {
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
     expect(requests).toContain('/api/facilities/alpha/events/evt_a')
     expect(requests).toContain(
-      '/api/facilities/alpha/events?limit=100&webhook_id=0123&sig_status=INVALID',
+      '/api/facilities/alpha/events?limit=100&webhook_id_contains=0123&sig_status=INVALID',
     )
     expect(input('webhook-id').value).toBe('0123')
 
     fireEvent.click(screen.getByText('Paste & Diagnose (Offline)'))
-    await screen.findByText('Diagnose Locally')
+    await screen.findByText('Demo presets:')
     fireEvent.click(screen.getByText('Live Inspector'))
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
     expect(window.location.pathname + window.location.search).toBe(link)
@@ -268,18 +353,69 @@ describe('Live Inspector', () => {
 })
 
 describe('Paste & Diagnose', () => {
+  it('accepts a webhook that was signed now, and follows every edit', async () => {
+    stubApi()
+    openApp('/playground')
+    fireEvent.click(await screen.findByText('Valid v1'))
+    await screen.findByRole('heading', { name: 'VALID: Signature matches primary' })
+    // A preset must leave the form ready for the own webhook of the user.
+    expect(input('Simulated arrival Unix sec').value).toBe('')
+
+    fireEvent.change(input('Raw body'), { target: { value: '{"amount":1}' } })
+    await screen.findByRole('heading', { name: 'INVALID: Signature matches no local key' })
+    screen.getByText('What to Check')
+    expect(document.querySelector('pre')?.textContent).toMatch(/^msg_\w+\.\d+\.\{"amount":1\}$/)
+
+    fireEvent.change(input('Simulated arrival Unix sec'), { target: { value: 'soon' } })
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('heading', { name: /INVALID/ })).toBeNull()
+  })
+
+  it('blames the key and not the age of an old webhook, and claims no probe that did not run', async () => {
+    stubApi()
+    openApp('/playground')
+    fireEvent.click(await screen.findByText('Valid v1'))
+    await screen.findByRole('heading', { name: /^VALID/ })
+    const headers = input('Raw headers')
+    const valid = headers.value
+    fireEvent.change(headers, {
+      target: { value: valid.replace(/(timestamp: ).*/, '$11700000000') },
+    })
+    await screen.findByRole('heading', { name: 'INVALID: Signature matches no local key' })
+    screen.getByText('What to Check')
+    screen.getByText('ERROR: Timestamp too old on arrival')
+
+    fireEvent.change(headers, { target: { value: valid.replace(/(signature: ).*/, '$1v1,abc') } })
+    await screen.findByRole('heading', { name: 'INVALID: Signature is not valid Base64' })
+    expect(screen.queryByText('What to Check')).toBeNull()
+  })
+
+  it('says that the signature is correct when only the time is wrong', async () => {
+    stubApi()
+    openApp('/playground')
+    fireEvent.click(await screen.findByText('Valid v1'))
+    await screen.findByRole('heading', { name: /^VALID/ })
+    fireEvent.change(input('Simulated arrival Unix sec'), { target: { value: '1700000000' } })
+    await screen.findByRole('heading', { name: 'INVALID: Timestamp in the future on arrival' })
+    screen.getByText('The signature itself is correct: it matches primary.')
+    expect(screen.queryByText('What to Check')).toBeNull()
+  })
+
   it('works without a request, and keeps the draft while the other page is open', async () => {
     const { requests } = stubApi()
     openApp('/playground')
     fireEvent.click(await screen.findByText('Hex Signature Bug'))
     await screen.findByText('SIGNATURE_HEX_ENCODING_HINT')
     fireEvent.change(input('Signing secret'), { target: { value: 'whsec_typed' } })
+    // The old result must not stay next to the new key.
+    await screen.findByRole('heading', { name: 'INVALID: No usable local key' })
+    expect(screen.queryByText('SIGNATURE_HEX_ENCODING_HINT')).toBeNull()
     expect(requests).toEqual([])
 
     fireEvent.click(screen.getByText('Live Inspector'))
     await screen.findByText('Connect to Facility')
     fireEvent.click(screen.getByText('Paste & Diagnose (Offline)'))
-    await screen.findByText('SIGNATURE_HEX_ENCODING_HINT')
+    await screen.findByRole('heading', { name: 'INVALID: No usable local key' })
     expect(input('Signing secret').value).toBe('whsec_typed')
     expect(window.location.href + JSON.stringify({ ...window.sessionStorage })).not.toContain(
       'whsec_',

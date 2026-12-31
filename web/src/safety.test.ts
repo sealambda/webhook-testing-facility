@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { concatBytes, encodeBase64, encodeHex, encodeUtf8 } from '../../src/verify/base64.ts'
 import { verifyWebhook } from '../../src/verify/engine.ts'
 import type { LocalKey } from '../../src/verify/types.ts'
-import { buildCurlCommand, parseHeaderLines } from './format.ts'
+import { buildCurlCommand, formatJsonPretty, parseHeaderLines } from './format.ts'
 
 const KEY_BYTES = new Uint8Array(32).map((_, i) => (i + 23) & 0xff)
 const KEY_BYTES_ALT = new Uint8Array(32).map((_, i) => (i + 97) & 0xff)
@@ -80,10 +80,77 @@ describe('Inspector UI safety & offline Paste & Diagnose', () => {
       'POST',
       [['X-Bad', "a'b; rm -rf /"]],
       xssPayload,
+      encodeBase64(encodeUtf8(xssPayload)),
     )
     expect(curl).toContain(`'X-Bad: a'\\''b; rm -rf /'`)
     expect(curl).toContain(
       `--data-raw '<script>alert(1)</script><svg onload="alert('\\''xss'\\'')"><b>'`,
+    )
+  })
+
+  it('sends bytes that are no shell text through Base64 in the curl output', () => {
+    const curl = (text: string, bytes: Uint8Array) =>
+      buildCurlCommand('https://example.com/in/tok', 'POST', [], text, encodeBase64(bytes))
+    // Not UTF-8, a byte order mark that the decoder strips, and NUL.
+    for (const [text, bytes] of [
+      ['\ufffd\ufffd', new Uint8Array([0xff, 0xfe])],
+      ['{}', new Uint8Array([0xef, 0xbb, 0xbf, 0x7b, 0x7d])],
+      ['a\0b', new Uint8Array([0x61, 0, 0x62])],
+    ] as const) {
+      expect(curl(text, bytes)).toMatch(
+        new RegExp(`^printf %s '${encodeBase64(bytes)}' \\| openssl base64 -d -A \\| curl `),
+      )
+      expect(curl(text, bytes)).toContain('--data-binary @-')
+    }
+    expect(curl('', new Uint8Array())).not.toContain('--data')
+  })
+
+  it('reads the headers back from its own curl output', () => {
+    const headers: [string, string][] = [
+      ['webhook-id', "msg_it's"],
+      ['webhook-signature', 'v1,a= v1,b='],
+      ['x-quote', '"q" \\ -H'],
+    ]
+    const curl = buildCurlCommand(
+      'https://example.com/in/tok',
+      'POST',
+      headers,
+      '{"a":1}',
+      'eyJhIjoxfQ==',
+    )
+    expect(parseHeaderLines(curl)).toEqual(headers)
+    // Only the header lines of the command, and the double quotes of the README.
+    expect(parseHeaderLines(`-H 'webhook-id: msg_1' \\\n  -H "x-a: \\"b\\"" \\`)).toEqual([
+      ['webhook-id', 'msg_1'],
+      ['x-a', '"b"'],
+    ])
+    expect(parseHeaderLines("x-note: use -H 'a: b'")).toEqual([['x-note', "use -H 'a: b'"]])
+  })
+
+  it('indents JSON without changing any value', () => {
+    const json =
+      '{"id":12345678901234567890,"k":1,"k":2.0, "s":"{\\"a\\": [1, 2]}  ,","e":{ },"l":[ ],"n":[null,-1e5]}'
+    const { isJson, formatted } = formatJsonPretty(json)
+    expect(isJson).toBe(true)
+    expect(formatted).toBe(
+      [
+        '{',
+        '  "id": 12345678901234567890,',
+        '  "k": 1,',
+        '  "k": 2.0,',
+        '  "s": "{\\"a\\": [1, 2]}  ,",',
+        '  "e": {},',
+        '  "l": [],',
+        '  "n": [',
+        '    null,',
+        '    -1e5',
+        '  ]',
+        '}',
+      ].join('\n'),
+    )
+    expect(formatJsonPretty('{"a":}')).toEqual({ isJson: false, formatted: '{"a":}' })
+    expect(formatJsonPretty('['.repeat(50_000) + ']'.repeat(50_000)).formatted.length).toBeLessThan(
+      10_000_000,
     )
   })
 

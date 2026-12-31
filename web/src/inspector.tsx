@@ -1,10 +1,13 @@
+import { IconAlertTriangle, IconChevronDown } from '@tabler/icons-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
-import { type SubmitEvent, useState } from 'react'
+import { cn } from 'cn'
+import { type SubmitEvent, useEffect, useRef, useState } from 'react'
 import {
   ALLOWED_CHAOS_STATUSES,
   type AllowedChaosStatus,
   type EventSummary,
+  type FacilityConfig,
   type ListEventsResponse,
 } from '../../src/api.ts'
 import { clearEvents, fetchAuthStatus, patchConfig, setStoredToken } from './api.ts'
@@ -19,7 +22,6 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from './components/ui/alert-dialog.tsx'
-import { Badge } from './components/ui/badge.tsx'
 import { Button } from './components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card.tsx'
 import { Checkbox } from './components/ui/checkbox.tsx'
@@ -29,8 +31,16 @@ import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { EventDetailPane } from './event-detail.tsx'
 import { formatIsoTime, formatRelativeTime } from './format.ts'
-import { authQuery, configQuery, eventsQuery, facilityKey } from './queries.ts'
-import { ErrorBanner, StatusBanner, ToneBadge, VERDICTS, VerdictBadge } from './report.tsx'
+import { authQuery, configQuery, eventsQuery, facilityKey, latestSeqQuery } from './queries.ts'
+import {
+  DIAGNOSTIC_TITLES,
+  ErrorBanner,
+  StatusBanner,
+  ToneBadge,
+  VERDICTS,
+  VerdictBadge,
+  verdictLabel,
+} from './report.tsx'
 import type { InspectorSearch } from './router.tsx'
 
 const AUTO_REFRESH_MS = 3000
@@ -130,26 +140,54 @@ function Login({ bin }: { bin: string }) {
 function Facility({ bin, token }: { bin: string; token: string }) {
   const { event, verdict, webhook_id } = useSearch({ from: '/' })
   const [{ autoRefresh, groupByRetry }] = useAppState()
-  const events = useQuery({
-    ...eventsQuery(bin, token, { sigStatus: verdict, webhookId: webhook_id }),
-    refetchInterval: autoRefresh && AUTO_REFRESH_MS,
-  })
+  const queryClient = useQueryClient()
+  const events = useQuery(
+    eventsQuery(bin, token, { sigStatus: verdict, webhookIdContains: webhook_id }),
+  )
 
+  const shownSeq = events.data?.latest_seq
+  const latest = useQuery({
+    ...latestSeqQuery(bin, token, shownSeq ?? 0),
+    enabled: autoRefresh && shownSeq !== undefined,
+    refetchInterval: AUTO_REFRESH_MS,
+  })
+  // Not "greater than", because the number falls when somebody clears the events.
+  const outdated = latest.data !== undefined && latest.data !== shownSeq
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the time makes every poll retry a failed reload
+  useEffect(() => {
+    if (!outdated) return
+    // Let a slow reload finish. Every poll would cancel it, and it would never arrive.
+    void queryClient.invalidateQueries({ queryKey: facilityKey(bin) }, { cancelRefetch: false })
+  }, [outdated, latest.dataUpdatedAt, queryClient, bin])
+
+  const previous = useRef(event)
+  useEffect(() => {
+    // Back from an event that replaced the feed: the focus was in it, so return it to its row.
+    if (!event && previous.current && document.activeElement === document.body) {
+      document.getElementById(previous.current)?.focus()
+    }
+    previous.current = event
+  }, [event])
+
+  // Below `lg` there is room for the feed or for the event, not for both.
+  const feedOnly = cn(event && 'max-lg:hidden')
   return (
     <div className="flex flex-col gap-4">
-      <ChaosBar bin={bin} token={token} />
-      <ErrorBanner error={events.error} />
+      <ErrorBanner error={events.error ?? latest.error} />
       {events.isLoading && <StatusBanner>Loading events…</StatusBanner>}
-      <FilterBar bin={bin} token={token} />
+      <div className={cn('flex flex-col gap-4', feedOnly)}>
+        <ChaosBar bin={bin} token={token} />
+        <FilterBar bin={bin} token={token} />
+      </div>
       <div className="grid items-start gap-4 lg:grid-cols-[22rem_minmax(0,1fr)]">
-        <aside>
-          <Card className="max-h-[75vh] gap-0 divide-y overflow-y-auto py-0">
+        <aside className={feedOnly}>
+          <Card className="gap-0 divide-y py-0 lg:max-h-[75vh] lg:overflow-y-auto">
             {events.data && (
               <EventFeed
                 bin={bin}
                 list={events.data}
                 grouped={groupByRetry}
-                nowMs={events.dataUpdatedAt}
+                nowMs={Math.max(events.dataUpdatedAt, latest.dataUpdatedAt)}
               />
             )}
           </Card>
@@ -166,13 +204,17 @@ interface ChaosDraft {
   strict?: boolean
 }
 
+function describeResponses(config: FacilityConfig): string {
+  const delay = config.response_delay_ms > 0 ? ` after ${config.response_delay_ms} ms` : ''
+  const strict = config.strict_reject ? ', or 401 if the signature is invalid' : ''
+  return `Senders get HTTP ${config.chaos_status}${delay}${strict}.`
+}
+
 function ChaosBar({ bin, token }: { bin: string; token: string }) {
   const queryClient = useQueryClient()
-  const [{ autoRefresh }] = useAppState()
-  const { data: config, error } = useQuery({
-    ...configQuery(bin, token),
-    refetchInterval: autoRefresh && AUTO_REFRESH_MS,
-  })
+  const { data: config, error } = useQuery(configQuery(bin, token))
+  const [open, setOpen] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
   // Only what the user changed. The rest follows the server, so a refresh never undoes an edit.
   const [draft, setDraft] = useState<ChaosDraft>({})
   const apply = useMutation({
@@ -180,6 +222,9 @@ function ChaosBar({ bin, token }: { bin: string; token: string }) {
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: configQuery(bin, token).queryKey })
       setDraft({})
+      setOpen(false)
+      // Both buttons that can apply a change are gone now.
+      toggle.current?.focus()
     },
   })
   if (!config) return <ErrorBanner error={error} />
@@ -192,53 +237,90 @@ function ChaosBar({ bin, token }: { bin: string; token: string }) {
     setDraft((prev) => ({ ...prev, ...patch }))
   }
 
+  // `strict_reject` is no chaos here: STRICT_REJECT can make it the normal state of a facility.
+  const active = config.chaos_status >= 400 || config.response_delay_ms > 0
   return (
     <>
-      <form
-        className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-card p-3 ring-1 ring-foreground/10"
-        // The server validates. The browser would also refuse a delay between two steps of 50 ms.
-        noValidate
-        onSubmit={(ev) => {
-          ev.preventDefault()
-          apply.mutate({
-            chaos_status: Number(status) as AllowedChaosStatus,
-            response_delay_ms: Number(delay),
-            strict_reject: strict,
-          })
-        }}
+      <div
+        className={cn(
+          'flex flex-wrap items-center gap-x-3 gap-y-2',
+          active && 'rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2',
+        )}
       >
-        <span className="font-medium text-amber-400">Chaos Controls</span>
-        <Label>
-          HTTP
-          <NativeSelect value={status} onChange={(ev) => edit({ status: ev.target.value })}>
-            {ALLOWED_CHAOS_STATUSES.map((code) => (
-              <NativeSelectOption key={code}>{code}</NativeSelectOption>
-            ))}
-          </NativeSelect>
-        </Label>
-        <Label>
-          Delay (ms)
-          <Input
-            className="w-20 tabular-nums"
-            type="number"
-            min={0}
-            max={5000}
-            step={50}
-            value={delay}
-            onChange={(ev) => edit({ delay: ev.target.value })}
-          />
-        </Label>
-        <Label>
-          <Checkbox checked={strict} onCheckedChange={(checked) => edit({ strict: checked })} />
-          Strict 401 on invalid
-        </Label>
-        <Button type="submit">Apply Chaos</Button>
-        <span className="ml-auto text-muted-foreground">
+        <p role="status" className="flex items-center gap-1.5">
+          {active && (
+            <>
+              <IconAlertTriangle aria-hidden className="size-4 shrink-0 text-amber-400" />
+              <strong className="font-medium text-amber-400">Chaos active.</strong>
+            </>
+          )}
+          <span>{describeResponses(config)}</span>
+        </p>
+        <div className="flex gap-2">
+          {active && (
+            <Button
+              variant="outline"
+              onClick={() => apply.mutate({ chaos_status: 200, response_delay_ms: 0 })}
+            >
+              Reset
+            </Button>
+          )}
+          <Button
+            ref={toggle}
+            variant="outline"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            Chaos Controls
+            <IconChevronDown data-icon="inline-end" className={cn(open && 'rotate-180')} />
+          </Button>
+        </div>
+        <span className="text-muted-foreground sm:ml-auto">
           {`Bin: ${config.bin_id} · Ring buffer: ${config.max_events} · TTL: ${config.retention_days}d · Keys: ${config.configured_keys.length}`}
         </span>
-      </form>
+      </div>
+      {open && (
+        <form
+          className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-card p-3 ring-1 ring-foreground/10"
+          // The server validates. The browser would also refuse a delay between two steps of 50 ms.
+          noValidate
+          onSubmit={(ev) => {
+            ev.preventDefault()
+            apply.mutate({
+              chaos_status: Number(status) as AllowedChaosStatus,
+              response_delay_ms: Number(delay),
+              strict_reject: strict,
+            })
+          }}
+        >
+          <Label>
+            HTTP
+            <NativeSelect value={status} onChange={(ev) => edit({ status: ev.target.value })}>
+              {ALLOWED_CHAOS_STATUSES.map((code) => (
+                <NativeSelectOption key={code}>{code}</NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </Label>
+          <Label>
+            Delay (ms)
+            <Input
+              className="w-20 tabular-nums"
+              type="number"
+              min={0}
+              max={5000}
+              step={50}
+              value={delay}
+              onChange={(ev) => edit({ delay: ev.target.value })}
+            />
+          </Label>
+          <Label>
+            <Checkbox checked={strict} onCheckedChange={(checked) => edit({ strict: checked })} />
+            Strict 401 on invalid
+          </Label>
+          <Button type="submit">Apply Chaos</Button>
+        </form>
+      )}
       <ErrorBanner error={apply.error ?? error} />
-      {apply.isSuccess && <StatusBanner>Updated chaos settings.</StatusBanner>}
     </>
   )
 }
@@ -288,7 +370,9 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
         >
           <NativeSelectOption value="">All verdicts</NativeSelectOption>
           {VERDICTS.map((value) => (
-            <NativeSelectOption key={value}>{value}</NativeSelectOption>
+            <NativeSelectOption key={value} value={value}>
+              {verdictLabel(value)}
+            </NativeSelectOption>
           ))}
         </NativeSelect>
         <div className="flex gap-2">
@@ -302,6 +386,7 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
           <Button type="submit" variant="outline">
             Filter
           </Button>
+          {(verdict || webhook_id) && <ShowAllButton />}
         </div>
         <Label>
           <Checkbox
@@ -355,10 +440,24 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
   )
 }
 
+/** Not "Clear", because "Clear Events" deletes them. */
+function ShowAllButton() {
+  const setSearch = useSetSearch()
+  return (
+    <Button
+      variant="outline"
+      onClick={() => void setSearch({ verdict: undefined, webhook_id: undefined })}
+    >
+      Show all events
+    </Button>
+  )
+}
+
 function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
   const skew = ev.arrival_skew_seconds
   return (
     <Link
+      id={ev.event_id}
       to="/"
       search={(prev: InspectorSearch) => ({ ...prev, event: ev.event_id })}
       resetScroll={false}
@@ -366,13 +465,14 @@ function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
     >
       <div className="flex flex-wrap items-center gap-1.5">
         <VerdictBadge verdict={ev.sig_status} />
-        <Badge variant="outline">{ev.response_status}</Badge>
+        <ToneBadge tone={ev.response_status >= 400 ? 'warn' : 'neutral'}>
+          {ev.response_status}
+        </ToneBadge>
         {ev.retry && ev.retry.total_attempts > 1 && (
           <ToneBadge tone={ev.retry.stale_timestamp_reused ? 'warn' : 'neutral'}>
             {`retry ${ev.retry.attempt_number}/${ev.retry.total_attempts}${ev.retry.stale_timestamp_reused ? ' (stale ts)' : ''}`}
           </ToneBadge>
         )}
-        {ev.hint_count > 0 && <ToneBadge tone="hint">{`${ev.hint_count} hint`}</ToneBadge>}
         <span className="ml-auto text-muted-foreground" title={formatIsoTime(ev.received_at)}>
           {formatRelativeTime(ev.received_at, nowMs)}
         </span>
@@ -380,9 +480,15 @@ function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
       <div className="truncate font-mono">{ev.webhook_id ?? '(no webhook-id)'}</div>
       <div className="flex flex-wrap gap-x-2 text-muted-foreground tabular-nums">
         <span>{`#${ev.seq}`}</span>
-        <span>{`skew ${skew === null ? 'n/a' : `${skew >= 0 ? '+' : ''}${skew.toFixed(1)}s`}`}</span>
-        <span>{`${ev.body_bytes} B`}</span>
-        {ev.rotation_state !== 'NONE' && <span>{ev.rotation_state}</span>}
+        {ev.cause ? (
+          <span className="text-foreground">{DIAGNOSTIC_TITLES[ev.cause]}</span>
+        ) : (
+          <>
+            <span>{`skew ${skew === null ? 'n/a' : `${skew >= 0 ? '+' : ''}${skew.toFixed(1)}s`}`}</span>
+            <span>{`${ev.body_bytes} B`}</span>
+            <span>{ev.rotation_state}</span>
+          </>
+        )}
       </div>
     </Link>
   )
@@ -397,7 +503,25 @@ function EventFeed(props: {
 }) {
   const { bin, list, grouped, nowMs } = props
   const row = (ev: EventSummary) => <EventRow key={ev.event_id} ev={ev} nowMs={nowMs} />
+  const { verdict, webhook_id } = useSearch({ from: '/' })
 
+  if (list.events.length === 0 && list.latest_seq > 0) {
+    const filters = [
+      verdict && `the verdict ${verdictLabel(verdict)}`,
+      webhook_id && `"${webhook_id}" in the webhook-id`,
+    ]
+    return (
+      <Empty>
+        <EmptyHeader>
+          <EmptyTitle>No events match the filters.</EmptyTitle>
+          <EmptyDescription>
+            {`This bin has events, but none with ${filters.filter(Boolean).join(' and ')}.`}
+          </EmptyDescription>
+        </EmptyHeader>
+        <ShowAllButton />
+      </Empty>
+    )
+  }
   if (list.events.length === 0) {
     return (
       <Empty>

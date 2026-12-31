@@ -1,28 +1,28 @@
+import { IconArrowLeft } from '@tabler/icons-react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import { useEffect, useRef, useState } from 'react'
 import type { EventDetail, RetryChainSummary } from '../../src/api.ts'
-import { Button } from './components/ui/button.tsx'
-import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from './components/ui/card.tsx'
+import { buttonVariants } from './components/ui/button.tsx'
+import { Card, CardAction, CardContent, CardHeader } from './components/ui/card.tsx'
 import { Empty, EmptyDescription } from './components/ui/empty.tsx'
 import { TableCell, TableRow } from './components/ui/table.tsx'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './components/ui/tabs.tsx'
-import { buildCurlCommand, formatIsoTime, formatJsonPretty } from './format.ts'
+import { buildCurlCommand, formatIsoTime, formatJsonPretty, isExactText } from './format.ts'
 import { eventDetailQuery } from './queries.ts'
 import {
+  CodeBlock,
+  CopyButton,
   DataTable,
   ErrorBanner,
   Section,
   ToneBadge,
   VerdictBadge,
+  VerdictHeadline,
   VerificationReport,
+  verdictSummary,
 } from './report.tsx'
+import type { InspectorSearch } from './router.tsx'
 
 type PayloadTab = 'json' | 'raw' | 'base64' | 'headers'
 
@@ -39,9 +39,19 @@ export function EventDetailPane(props: {
     enabled: eventId !== undefined,
     placeholderData: keepPreviousData,
   })
+  const heading = useRef<HTMLHeadingElement>(null)
+  const back = useRef<HTMLAnchorElement>(null)
+  const shownId = isPlaceholderData ? undefined : data?.event_id
+  useEffect(() => {
+    // On a wide screen the link is hidden, and the focus stays in the feed next to the event.
+    if (!shownId || !back.current?.offsetParent) return
+    window.scrollTo(0, 0)
+    heading.current?.focus({ preventScroll: true })
+  }, [shownId])
+
   if (eventId === undefined) {
     return (
-      <Card>
+      <Card className="max-lg:hidden">
         <Empty>
           <EmptyDescription>
             Select an event to inspect diagnostics, retry history, and raw payload.
@@ -52,67 +62,85 @@ export function EventDetailPane(props: {
   }
 
   return (
-    <Card>
-      {(isPlaceholderData || (!data && !error)) && (
-        <Empty>
-          <EmptyDescription>Loading event…</EmptyDescription>
-        </Empty>
-      )}
-      {error && (
-        <CardContent>
-          <ErrorBanner error={error} />
-        </CardContent>
-      )}
-      {data && (
-        // The previous event keeps its space, but not its text, until the next one is here. Without
-        // it the page gets shorter for a moment, and the browser jumps to the top.
-        <div
-          className="flex flex-col gap-4"
-          style={{ visibility: isPlaceholderData ? 'hidden' : 'visible' }}
-        >
-          <CardHeader>
-            <CardTitle className="font-mono break-all">{data.event_id}</CardTitle>
-            <CardDescription>
-              {`seq #${data.seq} · ${formatIsoTime(data.received_at)} · HTTP ${data.response_status} · ${data.body_bytes} bytes · enc_mode=${data.enc_mode}`}
-            </CardDescription>
-            <CardAction>
-              <CopyCurlButton key={data.event_id} bin={bin} detail={data} />
-            </CardAction>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-6">
-            <VerificationReport result={data.verification} />
-            {data.retry_chain && data.retry_chain.total_attempts > 1 && (
-              <RetryTimeline chain={data.retry_chain} eventId={data.event_id} />
-            )}
-            <Payload detail={data} tab={tab} onTab={setTab} />
+    <div className="flex min-w-0 flex-col items-start gap-2">
+      <Link
+        ref={back}
+        to="/"
+        search={(prev: InspectorSearch) => ({ ...prev, event: undefined })}
+        resetScroll={false}
+        className={buttonVariants({ variant: 'outline', size: 'lg', className: 'lg:hidden' })}
+      >
+        <IconArrowLeft data-icon="inline-start" />
+        Back to events
+      </Link>
+      {/* On a narrow screen the focus moves to the heading, which already announces the event. */}
+      <p role="status" className="sr-only max-lg:hidden">
+        {data && shownId && `${verdictSummary(data.verification)}. ${data.webhook_id ?? ''}`}
+      </p>
+      <Card className="w-full">
+        {(isPlaceholderData || (!data && !error)) && (
+          <Empty>
+            <EmptyDescription>Loading event…</EmptyDescription>
+          </Empty>
+        )}
+        {error && (
+          <CardContent>
+            <ErrorBanner error={error} />
           </CardContent>
-        </div>
-      )}
-    </Card>
+        )}
+        {data && (
+          // The previous event keeps its space, but not its text, until the next one is here. Without
+          // it the page gets shorter for a moment, and the browser jumps to the top.
+          <div
+            className="flex flex-col gap-4"
+            style={{ visibility: isPlaceholderData ? 'hidden' : 'visible' }}
+          >
+            <CardHeader className="max-sm:grid-cols-1!">
+              <div className="flex flex-col gap-3">
+                <VerdictHeadline ref={heading} result={data.verification} />
+                <div className="text-muted-foreground">
+                  <div className="font-mono break-all text-foreground">
+                    {data.webhook_id ?? '(no webhook-id)'}
+                  </div>
+                  <div className="font-mono break-all">{data.event_id}</div>
+                  {`#${data.seq} · ${formatIsoTime(data.received_at)} · HTTP ${data.response_status} · ${data.body_bytes} bytes`}
+                </div>
+              </div>
+              <CardAction className="max-sm:col-start-1 max-sm:row-start-auto max-sm:justify-self-start">
+                <CopyButton
+                  key={data.event_id}
+                  label="Copy as curl"
+                  text={() => curlCommand(bin, data)}
+                />
+              </CardAction>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-6">
+              <VerificationReport
+                result={data.verification}
+                body={
+                  isExactText(data.raw_body_utf8, data.raw_body_b64) ? data.raw_body_utf8 : null
+                }
+              />
+              {data.retry_chain && data.retry_chain.total_attempts > 1 && (
+                <RetryTimeline chain={data.retry_chain} eventId={data.event_id} />
+              )}
+              <Payload detail={data} tab={tab} onTab={setTab} />
+            </CardContent>
+          </div>
+        )}
+      </Card>
+    </div>
   )
 }
 
-function CopyCurlButton({ bin, detail }: { bin: string; detail: EventDetail }) {
-  const [copied, setCopied] = useState(false)
-  const copy = async () => {
-    // Absent on a plain HTTP origin other than localhost.
-    if (!navigator.clipboard) return
-    const path = bin === 'default' ? '' : `${encodeURIComponent(bin)}/`
-    await navigator.clipboard.writeText(
-      buildCurlCommand(
-        `${window.location.origin}/in/${path}<INGEST_TOKEN>`,
-        detail.http_method,
-        detail.headers,
-        detail.raw_body_utf8,
-      ),
-    )
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1500)
-  }
-  return (
-    <Button variant="outline" onClick={() => void copy()}>
-      {copied ? 'Copied!' : 'Copy as curl'}
-    </Button>
+function curlCommand(bin: string, detail: EventDetail): string {
+  const path = bin === 'default' ? '' : `${encodeURIComponent(bin)}/`
+  return buildCurlCommand(
+    `${window.location.origin}/in/${path}<INGEST_TOKEN>`,
+    detail.http_method,
+    detail.headers,
+    detail.raw_body_utf8,
+    detail.raw_body_b64,
   )
 }
 
@@ -171,7 +199,7 @@ function Payload(props: {
       <Tabs value={tab} onValueChange={onTab}>
         <TabsList className="max-sm:h-auto! max-sm:flex-wrap">
           {tabs.map(([id, label]) => (
-            <TabsTrigger key={id} value={id}>
+            <TabsTrigger key={id} value={id} className="max-sm:h-8">
               {label}
             </TabsTrigger>
           ))}
@@ -183,14 +211,6 @@ function Payload(props: {
         ))}
       </Tabs>
     </Section>
-  )
-}
-
-function CodeBlock({ children }: { children: string }) {
-  return (
-    <pre className="max-h-115 overflow-y-auto rounded-md border bg-background p-3 font-mono wrap-anywhere whitespace-pre-wrap">
-      {children}
-    </pre>
   )
 }
 

@@ -45,7 +45,7 @@ function Layout() {
             WTF
           </span>
           <div className="text-xs/relaxed">
-            <div className="text-sm font-medium">Webhook Testing Facility</div>
+            <h1 className="text-sm font-medium">Webhook Testing Facility</h1>
             <div className="text-muted-foreground">
               Standard Webhooks Diagnostic Inspector · Cloudflare Workers + SQLite DO
             </div>

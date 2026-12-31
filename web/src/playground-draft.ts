@@ -13,6 +13,9 @@ export interface PlaygroundDraft {
   bodyText: string
   /** Unix seconds; blank means now. */
   receivedAt: string
+}
+
+export interface Diagnosis {
   result: VerificationResult | null
   error: string
 }
@@ -22,7 +25,6 @@ const DEMO_BYTES_ALT = new Uint8Array(32).map((_, i) => (i + 81) & 0xff)
 const DEMO_KEY_PRIMARY = `whsec_${encodeBase64(DEMO_BYTES)}`
 const DEMO_KEY_RETIRING = `whsec_${encodeBase64(DEMO_BYTES_ALT)}`
 const DEMO_ID = 'msg_playground_demo_001'
-const DEMO_TS = '1700000000'
 const DEMO_BODY = '{\n  "type": "invoice.paid",\n  "amount": 4200\n}'
 
 let nextRowId = 0
@@ -38,9 +40,7 @@ export const INITIAL_DRAFT: PlaygroundDraft = {
   keys: [primaryKey()],
   headersText: '',
   bodyText: DEMO_BODY,
-  receivedAt: DEMO_TS,
-  result: null,
-  error: '',
+  receivedAt: '',
 }
 
 export const PRESETS = [
@@ -67,14 +67,11 @@ async function hmacSha256(keyBytes: Uint8Array, message: Uint8Array): Promise<Ui
   return new Uint8Array(await crypto.subtle.sign('HMAC', key, message.slice()))
 }
 
-function sign(keyBytes: Uint8Array, body: string): Promise<Uint8Array> {
-  return hmacSha256(keyBytes, encodeUtf8(`${DEMO_ID}.${DEMO_TS}.${body}`))
-}
-
-const signBase64 = async (keyBytes: Uint8Array, body: string) =>
-  encodeBase64(await sign(keyBytes, body))
-
-async function presetSignature(preset: PresetId): Promise<string> {
+async function presetSignature(preset: PresetId, timestamp: number): Promise<string> {
+  const sign = (keyBytes: Uint8Array, body: string) =>
+    hmacSha256(keyBytes, encodeUtf8(`${DEMO_ID}.${timestamp}.${body}`))
+  const signBase64 = async (keyBytes: Uint8Array, body: string) =>
+    encodeBase64(await sign(keyBytes, body))
   switch (preset) {
     case 'valid':
     case 'svix':
@@ -96,29 +93,28 @@ async function presetSignature(preset: PresetId): Promise<string> {
   }
 }
 
-/** Fills the form with a demo webhook and diagnoses it. */
+/** A demo webhook, signed now, because the form takes a blank arrival time as now. */
 export async function loadPreset(preset: PresetId): Promise<PlaygroundDraft> {
   const prefix = preset === 'svix' ? 'svix' : 'webhook'
-  const signature = await presetSignature(preset)
-  const draft: PlaygroundDraft = {
+  const timestamp = Math.floor(Date.now() / 1000)
+  const signature = await presetSignature(preset, timestamp)
+  return {
     ...INITIAL_DRAFT,
     keys:
       preset === 'rotation' || preset === 'comma_sig'
         ? [primaryKey(), retiringKey()]
         : [primaryKey()],
-    headersText: `${prefix}-id: ${DEMO_ID}\n${prefix}-timestamp: ${DEMO_TS}\n${prefix}-signature: ${signature}`,
+    headersText: `${prefix}-id: ${DEMO_ID}\n${prefix}-timestamp: ${timestamp}\n${prefix}-signature: ${signature}`,
   }
-  return { ...draft, ...(await diagnose(draft)) }
 }
 
 /** Verifies the draft in the browser, without any request. */
-export async function diagnose(
-  draft: PlaygroundDraft,
-): Promise<Pick<PlaygroundDraft, 'result' | 'error'>> {
+export async function diagnose(draft: PlaygroundDraft): Promise<Diagnosis> {
+  if (!draft.headersText.trim()) return { result: null, error: '' }
   const receivedAt = draft.receivedAt.trim()
   if (receivedAt && !/^[0-9]+$/.test(receivedAt)) {
     return {
-      result: draft.result,
+      result: null,
       error: 'Simulated arrival time must be an integer Unix timestamp in seconds.',
     }
   }

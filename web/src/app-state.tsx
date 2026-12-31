@@ -22,7 +22,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     token: getStoredToken(),
     disconnected: false,
     groupByRetry: false,
-    autoRefresh: false,
+    autoRefresh: true,
     draft: INITIAL_DRAFT,
   }))
   const patchState = (patch: Patch) => {

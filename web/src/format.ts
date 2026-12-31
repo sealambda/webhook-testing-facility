@@ -1,7 +1,37 @@
+import { encodeBase64, encodeUtf8 } from '../../src/verify/index.ts'
+
+/** Deeper levels get no more indentation, so a hostile `[[[[...` cannot fill the memory of the tab. */
+const MAX_INDENT_LEVELS = 32
+
+/** Indents valid JSON. `JSON.stringify` would round long numbers and drop duplicate keys. */
+function indentJson(json: string): string {
+  let depth = 0
+  const newline = () => `\n${'  '.repeat(Math.min(depth, MAX_INDENT_LEVELS))}`
+  // Strings, empty containers, punctuation, whitespace. Numbers and literals stay as they are.
+  return json.replace(/"(?:[^"\\]+|\\.)*"|\{\s*\}|\[\s*\]|[{}[\],:]|\s+/g, (token) => {
+    switch (token) {
+      case '{':
+      case '[':
+        depth += 1
+        return token + newline()
+      case '}':
+      case ']':
+        depth -= 1
+        return newline() + token
+      case ',':
+        return token + newline()
+      case ':':
+        return ': '
+      default:
+        return token.startsWith('"') ? token : token.replace(/\s+/g, '')
+    }
+  })
+}
+
 export function formatJsonPretty(rawUtf8: string): { isJson: boolean; formatted: string } {
   try {
-    const parsed: unknown = JSON.parse(rawUtf8)
-    return { isJson: true, formatted: JSON.stringify(parsed, null, 2) }
+    JSON.parse(rawUtf8)
+    return { isJson: true, formatted: indentJson(rawUtf8) }
   } catch {
     return { isJson: false, formatted: rawUtf8 }
   }
@@ -23,29 +53,51 @@ const SKIP_CURL_HEADERS = new Set([
   'x-real-ip',
 ])
 
+/** False for bytes that are not UTF-8, and for a byte order mark, which the decoder strips. */
+export function isExactText(utf8: string, base64: string): boolean {
+  return encodeBase64(encodeUtf8(utf8)) === base64
+}
+
 export function buildCurlCommand(
   url: string,
   method: string,
   headers: readonly [string, string][],
   rawBodyUtf8: string,
+  rawBodyB64: string,
 ): string {
+  // No shell argument can hold a NUL.
+  const isText = isExactText(rawBodyUtf8, rawBodyB64) && !rawBodyUtf8.includes('\0')
   const lines = [`curl -i -X ${method} ${escapeShellSingleQuoted(url)}`]
   for (const [name, value] of headers) {
     if (SKIP_CURL_HEADERS.has(name.toLowerCase())) continue
     lines.push(`  -H ${escapeShellSingleQuoted(`${name}: ${value}`)}`)
   }
-  if (rawBodyUtf8.length > 0) {
+  if (!isText) lines.push('  --data-binary @-')
+  else if (rawBodyUtf8.length > 0) {
     lines.push(`  --data-raw ${escapeShellSingleQuoted(rawBodyUtf8)}`)
   }
-  return lines.join(' \\\n')
+  const command = lines.join(' \\\n')
+  return isText ? command : `printf %s '${rawBodyB64}' | openssl base64 -d -A | ${command}`
+}
+
+const CURL_COMMAND = /^\s*(?:curl\s|-H\s|--header[\s=])/m
+const CURL_HEADER = /(?:^|\s)(?:-H|--header)[\s=]+(?:'((?:[^']|'\\'')*)'|"((?:[^"\\]|\\.)*)")/g
+
+/** The values of the header arguments of a curl command, such as the one of "Copy as curl". */
+function curlHeaderLines(command: string): string[] {
+  return Array.from(
+    command.matchAll(CURL_HEADER),
+    ([, single, double = '']) => single?.replaceAll("'\\''", "'") ?? double.replace(/\\(.)/g, '$1'),
+  )
 }
 
 /**
- * Parses raw `Header-Name: value` lines preserving order and duplicate headers.
+ * Parses raw `Header-Name: value` lines, or the headers of a curl command, preserving order and
+ * duplicate headers.
  */
 export function parseHeaderLines(text: string): [string, string][] {
   const result: [string, string][] = []
-  const lines = text.split(/\r?\n/)
+  const lines = CURL_COMMAND.test(text) ? curlHeaderLines(text) : text.split(/\r?\n/)
   for (const line of lines) {
     if (line.trim().length === 0) continue
     const colonIdx = line.indexOf(':')

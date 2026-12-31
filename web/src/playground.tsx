@@ -1,4 +1,5 @@
 import { IconPlus } from '@tabler/icons-react'
+import { useEffect, useState } from 'react'
 import type { KeyStatus } from '../../src/verify/types.ts'
 import { useAppState } from './app-state.tsx'
 import { Button } from './components/ui/button.tsx'
@@ -9,6 +10,7 @@ import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { Textarea } from './components/ui/textarea.tsx'
 import {
+  type Diagnosis,
   type DraftKey,
   diagnose,
   draftKey,
@@ -16,7 +18,14 @@ import {
   type PlaygroundDraft,
   PRESETS,
 } from './playground-draft.ts'
-import { ErrorBanner, Section, ToneBadge, VerificationReport } from './report.tsx'
+import {
+  ErrorBanner,
+  Section,
+  ToneBadge,
+  VerdictHeadline,
+  VerificationReport,
+  verdictSummary,
+} from './report.tsx'
 
 function KeyRow(props: {
   row: DraftKey
@@ -61,6 +70,17 @@ export function PlaygroundPage() {
   const edit = (patch: Partial<PlaygroundDraft>) => {
     patchState((state) => ({ draft: { ...state.draft, ...patch } }))
   }
+  const [{ result, error }, setDiagnosis] = useState<Diagnosis>({ result: null, error: '' })
+  useEffect(() => {
+    // An older draft can finish after a newer one, and must not replace its result.
+    let current = true
+    void diagnose(draft).then((next) => {
+      if (current) setDiagnosis(next)
+    })
+    return () => {
+      current = false
+    }
+  }, [draft])
 
   return (
     <div className="flex flex-col gap-4">
@@ -111,7 +131,7 @@ export function PlaygroundPage() {
                 Add Key
               </Button>
             </Section>
-            <Section title="Raw Headers (ordered, one per line)">
+            <Section title="Raw Headers (one per line, or curl -H lines)">
               <Textarea
                 className="max-h-96 min-h-32 resize-y font-mono"
                 aria-label="Raw headers"
@@ -131,33 +151,36 @@ export function PlaygroundPage() {
                 onChange={(ev) => edit({ bodyText: ev.target.value })}
               />
             </Section>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <Label>
-                Simulated arrival Unix sec
-                <Input
-                  className="w-44 font-mono"
-                  placeholder="Unix seconds (blank = now)"
-                  value={draft.receivedAt}
-                  onChange={(ev) => edit({ receivedAt: ev.target.value })}
-                />
-              </Label>
-              <Button size="lg" onClick={() => void diagnose(draft).then(edit)}>
-                Diagnose Locally
-              </Button>
-            </div>
+            <Label className="flex-wrap">
+              Simulated arrival Unix sec
+              <Input
+                className="w-44 font-mono"
+                placeholder="blank = now"
+                value={draft.receivedAt}
+                onChange={(ev) => edit({ receivedAt: ev.target.value })}
+              />
+            </Label>
           </CardContent>
         </Card>
 
         <Card>
-          <CardContent className="flex flex-col gap-4">
-            <ErrorBanner error={draft.error ? new Error(draft.error) : null} />
-            {draft.result ? (
-              <VerificationReport result={draft.result} />
-            ) : (
+          <CardContent className="flex flex-col gap-6">
+            <p role="status" className="sr-only">
+              {result && verdictSummary(result)}
+            </p>
+            <ErrorBanner error={error ? new Error(error) : null} />
+            {result && (
+              <>
+                <VerdictHeadline result={result} />
+                <VerificationReport result={result} body={draft.bodyText} />
+              </>
+            )}
+            {!result && !error && (
               <Empty>
                 <EmptyDescription>
-                  Click "Diagnose Locally" or pick a preset above. Verification runs 100% in your
-                  browser with zero network requests.
+                  Paste the headers and the body of a webhook, or pick a preset above. The result
+                  follows every edit. Verification runs 100% in your browser with zero network
+                  requests.
                 </EmptyDescription>
               </Empty>
             )}
