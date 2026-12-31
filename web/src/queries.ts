@@ -1,4 +1,4 @@
-import { QueryClient, queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, QueryClient, queryOptions } from '@tanstack/react-query'
 import { fetchAuthStatus, fetchConfig, fetchEventDetail, fetchEvents } from './api.ts'
 
 export function createQueryClient(): QueryClient {
@@ -35,6 +35,7 @@ export const eventsQuery = (
   queryOptions({
     queryKey: [...facilityKey(bin), 'events', filters],
     queryFn: () => fetchEvents(bin, token, filters),
+    placeholderData: keepPreviousData,
   })
 
 /**

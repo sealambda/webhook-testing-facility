@@ -1,4 +1,11 @@
-import { IconAlertTriangle, IconChevronDown } from '@tabler/icons-react'
+import {
+  IconAlertTriangle,
+  IconChevronDown,
+  IconDotsVertical,
+  IconKey,
+  IconRefresh,
+  IconX,
+} from '@tabler/icons-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { cn } from 'cn'
@@ -11,16 +18,17 @@ import {
   type ListEventsResponse,
 } from '../../src/api.ts'
 import { clearEvents, fetchAuthStatus, patchConfig, setStoredToken } from './api.ts'
+import { AppHeader, HeaderPopover } from './app-header.tsx'
 import { useAppState } from './app-state.tsx'
 import {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
+  AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-  AlertDialogTrigger,
 } from './components/ui/alert-dialog.tsx'
 import { Button } from './components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card.tsx'
@@ -30,20 +38,24 @@ import { Input } from './components/ui/input.tsx'
 import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { EventDetailPane } from './event-detail.tsx'
-import { formatIsoTime, formatRelativeTime } from './format.ts'
+import { buildStarterCurl, formatIsoTime, formatRelativeTime, ingestEndpointUrl } from './format.ts'
 import { authQuery, configQuery, eventsQuery, facilityKey, latestSeqQuery } from './queries.ts'
 import {
+  CodeBlock,
+  CopyButton,
   DIAGNOSTIC_TITLES,
   ErrorBanner,
   StatusBanner,
   ToneBadge,
+  useTickingNow,
   VERDICTS,
   VerdictBadge,
   verdictLabel,
 } from './report.tsx'
-import type { InspectorSearch } from './router.tsx'
+import type { InspectorSearch } from './search.ts'
 
 const AUTO_REFRESH_MS = 3000
+const SEARCH_DEBOUNCE_MS = 250
 
 /** Changes the search parameters and leaves the scroll position alone. */
 function useSetSearch() {
@@ -61,7 +73,16 @@ export function InspectorPage() {
   const [{ token, disconnected }] = useAppState()
   const auth = useQuery({ ...authQuery(bin, token), enabled: !disconnected })
 
-  if (auth.isLoading) return <StatusBanner>Checking credentials…</StatusBanner>
+  if (auth.isLoading) {
+    return (
+      <>
+        <AppHeader />
+        <main className="p-5">
+          <StatusBanner>Checking credentials…</StatusBanner>
+        </main>
+      </>
+    )
+  }
   if (disconnected || !auth.data?.authorized) return <Login key={bin} bin={bin} />
   return <Facility key={bin} bin={bin} token={token} />
 }
@@ -70,6 +91,10 @@ function Login({ bin }: { bin: string }) {
   const [{ token }, patchState] = useAppState()
   const queryClient = useQueryClient()
   const setSearch = useSetSearch()
+
+  useEffect(() => {
+    document.title = 'Connect · WTF'
+  }, [])
 
   const login = useMutation({
     mutationFn: async (input: { bin: string; token: string }) => {
@@ -93,108 +118,53 @@ function Login({ bin }: { bin: string }) {
   const onSubmit = (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault()
     const form = new FormData(ev.currentTarget)
+    const rawToken = String(form.get('token'))
     login.mutate({
       bin: String(form.get('bin')).trim() || 'default',
-      token: String(form.get('token')).trim(),
+      token: rawToken.replace(/^Bearer\s+/i, '').trim(),
     })
   }
 
   return (
-    <Card className="mx-auto mt-12 max-w-sm">
-      <CardHeader>
-        <CardTitle>
-          <h2>Connect to Facility</h2>
-        </CardTitle>
-        <CardDescription>
-          Your READ_TOKEN is kept strictly in browser sessionStorage and sent only in the
-          Authorization header (never in URLs).
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form className="flex flex-col gap-4" onSubmit={onSubmit}>
-          <Label className="flex-col items-start">
-            Facility Bin ID
-            <Input name="bin" defaultValue={bin} placeholder="default" autoComplete="off" />
-          </Label>
-          <Label className="flex-col items-start">
-            READ_TOKEN
-            <Input
-              name="token"
-              type="password"
-              defaultValue={token}
-              placeholder="Bearer READ_TOKEN"
-              autoComplete="off"
-            />
-          </Label>
-          <ErrorBanner error={login.error} />
-          {login.isPending && <StatusBanner>Checking credentials…</StatusBanner>}
-          <Button type="submit" size="lg">
-            Connect
-          </Button>
-        </form>
-      </CardContent>
-    </Card>
-  )
-}
-
-function Facility({ bin, token }: { bin: string; token: string }) {
-  const { event, verdict, webhook_id } = useSearch({ from: '/' })
-  const [{ autoRefresh, groupByRetry }] = useAppState()
-  const queryClient = useQueryClient()
-  const events = useQuery(
-    eventsQuery(bin, token, { sigStatus: verdict, webhookIdContains: webhook_id }),
-  )
-
-  const shownSeq = events.data?.latest_seq
-  const latest = useQuery({
-    ...latestSeqQuery(bin, token, shownSeq ?? 0),
-    enabled: autoRefresh && shownSeq !== undefined,
-    refetchInterval: AUTO_REFRESH_MS,
-  })
-  // Not "greater than", because the number falls when somebody clears the events.
-  const outdated = latest.data !== undefined && latest.data !== shownSeq
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the time makes every poll retry a failed reload
-  useEffect(() => {
-    if (!outdated) return
-    // Let a slow reload finish. Every poll would cancel it, and it would never arrive.
-    void queryClient.invalidateQueries({ queryKey: facilityKey(bin) }, { cancelRefetch: false })
-  }, [outdated, latest.dataUpdatedAt, queryClient, bin])
-
-  const previous = useRef(event)
-  useEffect(() => {
-    // Back from an event that replaced the feed: the focus was in it, so return it to its row.
-    if (!event && previous.current && document.activeElement === document.body) {
-      document.getElementById(previous.current)?.focus()
-    }
-    previous.current = event
-  }, [event])
-
-  // Below `lg` there is room for the feed or for the event, not for both.
-  const feedOnly = cn(event && 'max-lg:hidden')
-  return (
-    <div className="flex flex-col gap-4">
-      <ErrorBanner error={events.error ?? latest.error} />
-      {events.isLoading && <StatusBanner>Loading events…</StatusBanner>}
-      <div className={cn('flex flex-col gap-4', feedOnly)}>
-        <ChaosBar bin={bin} token={token} />
-        <FilterBar bin={bin} token={token} />
-      </div>
-      <div className="grid items-start gap-4 lg:grid-cols-[22rem_minmax(0,1fr)]">
-        <aside className={feedOnly}>
-          <Card className="gap-0 divide-y py-0 lg:max-h-[75vh] lg:overflow-y-auto">
-            {events.data && (
-              <EventFeed
-                bin={bin}
-                list={events.data}
-                grouped={groupByRetry}
-                nowMs={Math.max(events.dataUpdatedAt, latest.dataUpdatedAt)}
-              />
-            )}
-          </Card>
-        </aside>
-        <EventDetailPane bin={bin} token={token} eventId={event} />
-      </div>
-    </div>
+    <>
+      <AppHeader />
+      <main className="flex flex-1 items-center justify-center p-4">
+        <Card className="w-full max-w-sm">
+          <CardHeader>
+            <CardTitle>
+              <h2>Connect to Facility</h2>
+            </CardTitle>
+            <CardDescription>
+              Your READ_TOKEN is kept strictly in browser sessionStorage and sent only in the
+              Authorization header (never in URLs).
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form className="flex flex-col gap-4" onSubmit={onSubmit}>
+              <Label className="flex-col items-start">
+                Facility Bin ID
+                <Input name="bin" defaultValue={bin} placeholder="default" autoComplete="off" />
+              </Label>
+              <Label className="flex-col items-start">
+                READ_TOKEN
+                <Input
+                  name="token"
+                  type="password"
+                  defaultValue={token}
+                  placeholder="Paste READ_TOKEN"
+                  autoComplete="off"
+                />
+              </Label>
+              <ErrorBanner error={login.error} />
+              {login.isPending && <StatusBanner>Checking credentials…</StatusBanner>}
+              <Button type="submit" size="lg">
+                Connect
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      </main>
+    </>
   )
 }
 
@@ -210,129 +180,39 @@ function describeResponses(config: FacilityConfig): string {
   return `Senders get HTTP ${config.chaos_status}${delay}${strict}.`
 }
 
-function ChaosBar({ bin, token }: { bin: string; token: string }) {
-  const queryClient = useQueryClient()
-  const { data: config, error } = useQuery(configQuery(bin, token))
-  const [open, setOpen] = useState(false)
-  const toggle = useRef<HTMLButtonElement>(null)
-  // Only what the user changed. The rest follows the server, so a refresh never undoes an edit.
-  const [draft, setDraft] = useState<ChaosDraft>({})
-  const apply = useMutation({
-    mutationFn: (patch: Parameters<typeof patchConfig>[2]) => patchConfig(bin, token, patch),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: configQuery(bin, token).queryKey })
-      setDraft({})
-      setOpen(false)
-      // Both buttons that can apply a change are gone now.
-      toggle.current?.focus()
-    },
-  })
-  if (!config) return <ErrorBanner error={error} />
-
-  const status = draft.status ?? String(config.chaos_status)
-  const delay = draft.delay ?? String(config.response_delay_ms)
-  const strict = draft.strict ?? config.strict_reject
-  const edit = (patch: ChaosDraft) => {
-    apply.reset()
-    setDraft((prev) => ({ ...prev, ...patch }))
-  }
-
-  // `strict_reject` is no chaos here: STRICT_REJECT can make it the normal state of a facility.
-  const active = config.chaos_status >= 400 || config.response_delay_ms > 0
-  return (
-    <>
-      <div
-        className={cn(
-          'flex flex-wrap items-center gap-x-3 gap-y-2',
-          active && 'rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2',
-        )}
-      >
-        <p role="status" className="flex items-center gap-1.5">
-          {active && (
-            <>
-              <IconAlertTriangle aria-hidden className="size-4 shrink-0 text-amber-400" />
-              <strong className="font-medium text-amber-400">Chaos active.</strong>
-            </>
-          )}
-          <span>{describeResponses(config)}</span>
-        </p>
-        <div className="flex gap-2">
-          {active && (
-            <Button
-              variant="outline"
-              onClick={() => apply.mutate({ chaos_status: 200, response_delay_ms: 0 })}
-            >
-              Reset
-            </Button>
-          )}
-          <Button
-            ref={toggle}
-            variant="outline"
-            aria-expanded={open}
-            onClick={() => setOpen(!open)}
-          >
-            Chaos Controls
-            <IconChevronDown data-icon="inline-end" className={cn(open && 'rotate-180')} />
-          </Button>
-        </div>
-        <span className="text-muted-foreground sm:ml-auto">
-          {`Bin: ${config.bin_id} · Ring buffer: ${config.max_events} · TTL: ${config.retention_days}d · Keys: ${config.configured_keys.length}`}
-        </span>
-      </div>
-      {open && (
-        <form
-          className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg bg-card p-3 ring-1 ring-foreground/10"
-          // The server validates. The browser would also refuse a delay between two steps of 50 ms.
-          noValidate
-          onSubmit={(ev) => {
-            ev.preventDefault()
-            apply.mutate({
-              chaos_status: Number(status) as AllowedChaosStatus,
-              response_delay_ms: Number(delay),
-              strict_reject: strict,
-            })
-          }}
-        >
-          <Label>
-            HTTP
-            <NativeSelect value={status} onChange={(ev) => edit({ status: ev.target.value })}>
-              {ALLOWED_CHAOS_STATUSES.map((code) => (
-                <NativeSelectOption key={code}>{code}</NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </Label>
-          <Label>
-            Delay (ms)
-            <Input
-              className="w-20 tabular-nums"
-              type="number"
-              min={0}
-              max={5000}
-              step={50}
-              value={delay}
-              onChange={(ev) => edit({ delay: ev.target.value })}
-            />
-          </Label>
-          <Label>
-            <Checkbox checked={strict} onCheckedChange={(checked) => edit({ strict: checked })} />
-            Strict 401 on invalid
-          </Label>
-          <Button type="submit">Apply Chaos</Button>
-        </form>
-      )}
-      <ErrorBanner error={apply.error ?? error} />
-    </>
-  )
-}
-
-function FilterBar({ bin, token }: { bin: string; token: string }) {
-  const { verdict, webhook_id } = useSearch({ from: '/' })
+function Facility({ bin, token }: { bin: string; token: string }) {
+  const { event, verdict, webhook_id } = useSearch({ from: '/' })
   const [{ autoRefresh, groupByRetry }, patchState] = useAppState()
   const queryClient = useQueryClient()
   const setSearch = useSetSearch()
-  // Null while the user is not typing: the input then follows the URL.
-  const [webhookId, setWebhookId] = useState<string | null>(null)
-  const [confirming, setConfirming] = useState(false)
+  const navigate = useNavigate()
+  const tickingNow = useTickingNow()
+
+  const [facilityInfoOpen, setFacilityInfoOpen] = useState(false)
+  const [chaosOpen, setChaosOpen] = useState(false)
+  const [actionsOpen, setActionsOpen] = useState(false)
+  const [confirmingClear, setConfirmingClear] = useState(false)
+  const [chaosDraft, setChaosDraft] = useState<ChaosDraft>({})
+  const [webhookIdInput, setWebhookIdInput] = useState<string | null>(null)
+
+  const chaosTriggerRef = useRef<HTMLButtonElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const events = useQuery(
+    eventsQuery(bin, token, { sigStatus: verdict, webhookIdContains: webhook_id }),
+  )
+  const config = useQuery(configQuery(bin, token))
+
+  const applyChaos = useMutation({
+    mutationFn: (patch: Parameters<typeof patchConfig>[2]) => patchConfig(bin, token, patch),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: configQuery(bin, token).queryKey })
+      setChaosDraft({})
+      setChaosOpen(false)
+      chaosTriggerRef.current?.focus()
+    },
+  })
+
   const clear = useMutation({
     mutationFn: () => clearEvents(bin, token),
     onSuccess: async () => {
@@ -350,104 +230,540 @@ function FilterBar({ bin, token }: { bin: string; token: string }) {
     void setSearch({ event: undefined })
   }
 
+  // Only poll against real data, never stale placeholder data from a previous filter.
+  const shownSeq = events.isPlaceholderData ? undefined : events.data?.latest_seq
+  const latest = useQuery({
+    ...latestSeqQuery(bin, token, shownSeq ?? 0),
+    enabled: autoRefresh && shownSeq !== undefined,
+    refetchInterval: AUTO_REFRESH_MS,
+  })
+  // Not "greater than", because the number falls when somebody clears the events.
+  const outdated = latest.data !== undefined && latest.data !== shownSeq
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the time makes every poll retry a failed reload
+  useEffect(() => {
+    if (!outdated) return
+    // Let a slow reload finish. Every poll would cancel it, and it would never arrive.
+    void queryClient.invalidateQueries({ queryKey: facilityKey(bin) }, { cancelRefetch: false })
+  }, [outdated, latest.dataUpdatedAt, queryClient, bin])
+
+  // Debounced live webhook-id filter while typing.
+  useEffect(() => {
+    if (webhookIdInput === null) return
+    const next = webhookIdInput.trim() || undefined
+    if (next === webhook_id) return
+    const id = window.setTimeout(() => {
+      void navigate({
+        to: '/',
+        search: (prev: InspectorSearch) => ({ ...prev, webhook_id: next }),
+        resetScroll: false,
+      })
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(id)
+  }, [webhookIdInput, webhook_id, navigate])
+
+  // Return focus to the row when backing out of the mobile detail view, and keep active row in view.
+  const previousEvent = useRef(event)
+  useEffect(() => {
+    if (!event && previousEvent.current && document.activeElement === document.body) {
+      document.getElementById(previousEvent.current)?.focus()
+    } else if (event) {
+      document.getElementById(event)?.scrollIntoView?.({ block: 'nearest' })
+    }
+    previousEvent.current = event
+  }, [event])
+
+  // Keyboard shortcuts: j/k (or arrows) to move in the feed, / to search, r to refresh.
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+      const active = document.activeElement as HTMLElement | null
+      const tag = active?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable) {
+        return
+      }
+      if (ev.key === '/') {
+        ev.preventDefault()
+        searchInputRef.current?.focus()
+        return
+      }
+      if (ev.key === 'r') {
+        void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
+        return
+      }
+      if (ev.key === 'j' || ev.key === 'k' || ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        const list = events.data?.events ?? []
+        if (list.length === 0) return
+        ev.preventDefault()
+        const down = ev.key === 'j' || ev.key === 'ArrowDown'
+        const idx = list.findIndex((item) => item.event_id === event)
+        const nextIdx =
+          idx === -1 ? 0 : down ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1)
+        const target = list[nextIdx]
+        if (target && target.event_id !== event) {
+          void navigate({
+            to: '/',
+            search: (prev: InspectorSearch) => ({ ...prev, event: target.event_id }),
+            resetScroll: false,
+          })
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [bin, event, events.data, navigate, queryClient])
+
+  const cfg = config.data
+  const chaosActive = cfg !== undefined && (cfg.chaos_status >= 400 || cfg.response_delay_ms > 0)
+  const chaosStatusValue = chaosDraft.status ?? String(cfg?.chaos_status ?? 200)
+  const chaosDelayValue = chaosDraft.delay ?? String(cfg?.response_delay_ms ?? 0)
+  const chaosStrictValue = chaosDraft.strict ?? cfg?.strict_reject ?? false
+  const editChaos = (patch: ChaosDraft) => {
+    applyChaos.reset()
+    setChaosDraft((prev) => ({ ...prev, ...patch }))
+  }
+
+  const topError = events.error ?? latest.error ?? config.error ?? clear.error ?? applyChaos.error
+  const nowMs = Math.max(tickingNow, events.dataUpdatedAt, latest.dataUpdatedAt)
+  const hasFilters = Boolean(verdict || webhook_id)
+  const feedOnly = cn(event && 'max-lg:hidden')
+
+  const headerControls = (
+    <>
+      {/* Bin & Keys popover */}
+      <HeaderPopover
+        open={facilityInfoOpen}
+        onOpenChange={(next) => {
+          setFacilityInfoOpen(next)
+          if (next) {
+            setChaosOpen(false)
+            setActionsOpen(false)
+          }
+        }}
+        className="w-80"
+        trigger={
+          <>
+            <span className="font-mono">{`bin: ${bin}`}</span>
+            {cfg && (
+              <span className="ml-1 inline-flex items-center gap-0.5 text-muted-foreground">
+                <IconKey aria-hidden className="size-3" />
+                {cfg.configured_keys.length}
+              </span>
+            )}
+            <IconChevronDown
+              data-icon="inline-end"
+              className={cn(facilityInfoOpen && 'rotate-180')}
+            />
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <form
+            className="flex flex-col gap-1.5"
+            onSubmit={(ev) => {
+              ev.preventDefault()
+              const nextBin = String(new FormData(ev.currentTarget).get('bin')).trim() || 'default'
+              setFacilityInfoOpen(false)
+              void setSearch({
+                bin: nextBin === 'default' ? undefined : nextBin,
+                ...(nextBin !== bin && { event: undefined }),
+              })
+            }}
+          >
+            <Label className="text-[11px] text-muted-foreground">Facility Bin ID</Label>
+            <div className="flex gap-1.5">
+              <Input
+                key={bin}
+                name="bin"
+                defaultValue={bin}
+                placeholder="default"
+                className="font-mono"
+                autoComplete="off"
+              />
+              <Button type="submit" variant="outline" size="sm">
+                Switch
+              </Button>
+            </div>
+          </form>
+
+          {cfg && (
+            <>
+              <div className="flex flex-col gap-1 border-t pt-2.5">
+                <div className="text-[11px] font-medium text-muted-foreground">
+                  Configured Signing Keys
+                </div>
+                {cfg.configured_keys.length === 0 ? (
+                  <p className="text-muted-foreground">No signing keys configured.</p>
+                ) : (
+                  <ul className="flex flex-col gap-1">
+                    {cfg.configured_keys.map((key, index) => (
+                      // biome-ignore lint/suspicious/noArrayIndexKey: two keys can share an id
+                      <li key={index} className="flex items-center justify-between gap-2">
+                        <code className="truncate font-mono">{key.id}</code>
+                        <ToneBadge tone={key.status === 'active' ? 'ok' : 'neutral'}>
+                          {key.status}
+                        </ToneBadge>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-1 border-t pt-2.5 text-muted-foreground">
+                <div className="flex justify-between">
+                  <span>Ring buffer</span>
+                  <span className="font-mono text-foreground tabular-nums">{cfg.max_events}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>TTL retention</span>
+                  <span className="font-mono text-foreground tabular-nums">
+                    {`${cfg.retention_days}d`}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
+
+          <div className="flex flex-col gap-1 border-t pt-2.5">
+            <div className="text-[11px] font-medium text-muted-foreground">Ingest endpoint</div>
+            <div className="flex items-center gap-1.5 rounded-md border bg-background px-2 py-1">
+              <code className="min-w-0 flex-1 truncate font-mono text-[11px]">
+                {ingestEndpointUrl(window.location.origin, bin)}
+              </code>
+              <CopyButton
+                label="Copy ingest URL"
+                text={() => ingestEndpointUrl(window.location.origin, bin)}
+                iconOnly
+                variant="ghost"
+              />
+            </div>
+          </div>
+        </div>
+      </HeaderPopover>
+
+      {/* Chaos / Response popover */}
+      <HeaderPopover
+        open={chaosOpen}
+        onOpenChange={(next) => {
+          setChaosOpen(next)
+          if (next) {
+            setFacilityInfoOpen(false)
+            setActionsOpen(false)
+          }
+        }}
+        triggerRef={chaosTriggerRef}
+        triggerClassName={cn(
+          chaosActive && 'border-amber-400/40 bg-amber-400/10 text-amber-400 hover:bg-amber-400/15',
+        )}
+        className="w-72"
+        trigger={
+          <>
+            <span className="font-mono tabular-nums">
+              {chaosActive
+                ? `Chaos: ${cfg.chaos_status}`
+                : cfg
+                  ? `Response: ${cfg.chaos_status}${cfg.strict_reject ? ' · 401' : ''}`
+                  : 'Response'}
+            </span>
+            <IconChevronDown data-icon="inline-end" className={cn(chaosOpen && 'rotate-180')} />
+          </>
+        }
+      >
+        {cfg ? (
+          <form
+            className="flex flex-col gap-3"
+            // The server validates. The browser would also refuse a delay between two steps of 50 ms.
+            noValidate
+            onSubmit={(ev) => {
+              ev.preventDefault()
+              applyChaos.mutate({
+                chaos_status: Number(chaosStatusValue) as AllowedChaosStatus,
+                response_delay_ms: Number(chaosDelayValue),
+                strict_reject: chaosStrictValue,
+              })
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium">Chaos Controls</span>
+              {chaosActive && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => applyChaos.mutate({ chaos_status: 200, response_delay_ms: 0 })}
+                >
+                  Reset
+                </Button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <Label className="flex-col items-start gap-1">
+                HTTP
+                <NativeSelect
+                  className="w-full"
+                  value={chaosStatusValue}
+                  onChange={(ev) => editChaos({ status: ev.target.value })}
+                >
+                  {ALLOWED_CHAOS_STATUSES.map((code) => (
+                    <NativeSelectOption key={code}>{code}</NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </Label>
+              <Label className="flex-col items-start gap-1">
+                Delay (ms)
+                <Input
+                  className="w-full font-mono tabular-nums"
+                  type="number"
+                  min={0}
+                  max={5000}
+                  step={50}
+                  value={chaosDelayValue}
+                  onChange={(ev) => editChaos({ delay: ev.target.value })}
+                />
+              </Label>
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label>
+                <Checkbox
+                  checked={chaosStrictValue}
+                  onCheckedChange={(checked) => editChaos({ strict: checked })}
+                />
+                Strict 401 on invalid
+              </Label>
+              <p className="pl-6 text-[11px] text-muted-foreground">
+                Overrides the response with 401 when the signature is invalid.
+              </p>
+            </div>
+            <ErrorBanner error={applyChaos.error} />
+            <Button type="submit" size="sm">
+              Apply Chaos
+            </Button>
+          </form>
+        ) : (
+          <p className="text-xs text-muted-foreground">Loading facility config…</p>
+        )}
+      </HeaderPopover>
+
+      {/* Overflow menu for destructive Clear Events */}
+      <HeaderPopover
+        open={actionsOpen}
+        onOpenChange={(next) => {
+          setActionsOpen(next)
+          if (next) {
+            setFacilityInfoOpen(false)
+            setChaosOpen(false)
+          }
+        }}
+        triggerVariant="ghost"
+        triggerSize="icon-sm"
+        triggerLabel="Facility actions"
+        className="w-44 p-1"
+        trigger={<IconDotsVertical />}
+      >
+        <button
+          type="button"
+          className="flex w-full cursor-pointer items-center rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-destructive transition-colors hover:bg-destructive/15"
+          onClick={() => {
+            setActionsOpen(false)
+            setConfirmingClear(true)
+          }}
+        >
+          Clear Events
+        </button>
+      </HeaderPopover>
+
+      <Button variant="ghost" size="sm" onClick={disconnect}>
+        Disconnect
+      </Button>
+    </>
+  )
+
   return (
     <>
-      <ErrorBanner error={clear.error} />
-      <form
-        className="flex flex-wrap items-center gap-x-4 gap-y-2"
-        onSubmit={(ev) => {
-          ev.preventDefault()
-          if (webhookId !== null) void setSearch({ webhook_id: webhookId.trim() || undefined })
-          setWebhookId(null)
-        }}
-      >
-        <NativeSelect
-          aria-label="Verdict"
-          value={verdict ?? ''}
-          onChange={(ev) =>
-            void setSearch({ verdict: VERDICTS.find((value) => value === ev.target.value) })
-          }
+      <AppHeader right={headerControls} />
+
+      {/* Mounted outside the popover so closing the menu never unmounts the dialog. */}
+      <AlertDialog open={confirmingClear} onOpenChange={setConfirmingClear}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{`Delete all stored events in bin "${bin}"?`}</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently deletes every event in this bin, including events hidden by active
+              filters. This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                setConfirmingClear(false)
+                clear.mutate()
+              }}
+            >
+              Delete events
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Amber banner only when chaos is actively altering responses */}
+      {chaosActive && cfg && (
+        <div
+          role="status"
+          className="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-amber-400/30 bg-amber-400/10 px-4 py-1.5 text-xs"
         >
-          <NativeSelectOption value="">All verdicts</NativeSelectOption>
-          {VERDICTS.map((value) => (
-            <NativeSelectOption key={value} value={value}>
-              {verdictLabel(value)}
-            </NativeSelectOption>
-          ))}
-        </NativeSelect>
-        <div className="flex gap-2">
-          <Input
-            className="w-52"
-            aria-label="webhook-id"
-            placeholder="Filter webhook-id…"
-            value={webhookId ?? webhook_id ?? ''}
-            onChange={(ev) => setWebhookId(ev.target.value)}
-          />
-          <Button type="submit" variant="outline">
-            Filter
-          </Button>
-          {(verdict || webhook_id) && <ShowAllButton />}
-        </div>
-        <Label>
-          <Checkbox
-            checked={groupByRetry}
-            onCheckedChange={(checked) => patchState({ groupByRetry: checked })}
-          />
-          Group retries
-        </Label>
-        <Label>
-          <Checkbox
-            checked={autoRefresh}
-            onCheckedChange={(checked) => patchState({ autoRefresh: checked })}
-          />
-          Auto-refresh
-        </Label>
-        <div className="flex flex-1 gap-2">
+          <IconAlertTriangle aria-hidden className="size-4 shrink-0 text-amber-400" />
+          <strong className="font-medium text-amber-400">Chaos active.</strong>
+          <span>{describeResponses(cfg)}</span>
           <Button
             variant="outline"
-            onClick={() => void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })}
+            size="xs"
+            className="ml-auto"
+            onClick={() => applyChaos.mutate({ chaos_status: 200, response_delay_ms: 0 })}
           >
-            Refresh
-          </Button>
-          <AlertDialog open={confirming} onOpenChange={setConfirming}>
-            <AlertDialogTrigger render={<Button variant="destructive" />}>
-              Clear Events
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>{`Delete all stored events in bin "${bin}"?`}</AlertDialogTitle>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  variant="destructive"
-                  onClick={() => {
-                    setConfirming(false)
-                    clear.mutate()
-                  }}
-                >
-                  Delete events
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-          <Button variant="outline" className="ml-auto" onClick={disconnect}>
-            Disconnect
+            Reset
           </Button>
         </div>
-      </form>
+      )}
+
+      {topError && (
+        <div className="shrink-0 border-b px-4 py-2">
+          <ErrorBanner error={topError} />
+        </div>
+      )}
+
+      <div className="grid min-h-0 flex-1 lg:grid-cols-[21rem_minmax(0,1fr)] xl:grid-cols-[23rem_minmax(0,1fr)]">
+        <aside className={cn('flex min-h-0 flex-col border-r bg-card/30', feedOnly)}>
+          {/* Attached feed toolbar */}
+          <div className="flex shrink-0 flex-col gap-2 border-b bg-card/60 p-3">
+            <form
+              className="relative flex items-center"
+              onSubmit={(ev) => {
+                ev.preventDefault()
+                const next = (webhookIdInput ?? webhook_id ?? '').trim() || undefined
+                void setSearch({ webhook_id: next })
+                setWebhookIdInput(null)
+              }}
+            >
+              <Input
+                ref={searchInputRef}
+                aria-label="webhook-id"
+                placeholder="Search webhook-id… (/)"
+                className="pr-7 font-mono"
+                value={webhookIdInput ?? webhook_id ?? ''}
+                onChange={(ev) => setWebhookIdInput(ev.target.value)}
+              />
+              {(webhookIdInput ?? webhook_id) && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  className="absolute right-1.5 rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    setWebhookIdInput(null)
+                    void setSearch({ webhook_id: undefined })
+                  }}
+                >
+                  <IconX className="size-3.5" />
+                </button>
+              )}
+            </form>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <NativeSelect
+                aria-label="Verdict"
+                size="sm"
+                className="min-w-28 flex-1"
+                value={verdict ?? ''}
+                onChange={(ev) =>
+                  void setSearch({
+                    verdict: VERDICTS.find((value) => value === ev.target.value),
+                  })
+                }
+              >
+                <NativeSelectOption value="">All verdicts</NativeSelectOption>
+                {VERDICTS.map((value) => (
+                  <NativeSelectOption key={value} value={value}>
+                    {verdictLabel(value)}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+              <Label className="gap-1.5 text-[11px] font-normal text-muted-foreground">
+                <Checkbox
+                  checked={groupByRetry}
+                  onCheckedChange={(checked) => patchState({ groupByRetry: checked })}
+                />
+                Group retries
+              </Label>
+              <Label className="gap-1.5 text-[11px] font-normal text-muted-foreground">
+                <Checkbox
+                  checked={autoRefresh}
+                  onCheckedChange={(checked) => patchState({ autoRefresh: checked })}
+                />
+                <span className="inline-flex items-center gap-1">
+                  {autoRefresh && (
+                    <span aria-hidden className="size-1.5 rounded-full bg-emerald-400" />
+                  )}
+                  Auto-refresh
+                </span>
+              </Label>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label="Refresh"
+                title="Refresh (r)"
+                onClick={() => void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })}
+              >
+                <IconRefresh className={cn(events.isFetching && 'animate-spin')} />
+              </Button>
+            </div>
+
+            {hasFilters && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>Filters active</span>
+                <ShowAllButton
+                  onClear={() => {
+                    setWebhookIdInput(null)
+                    void setSearch({ verdict: undefined, webhook_id: undefined })
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Scrollable event feed */}
+          <div
+            className={cn(
+              'min-h-0 flex-1 overflow-y-auto',
+              events.isPlaceholderData && 'opacity-60 transition-opacity',
+            )}
+          >
+            {events.isLoading && (
+              <div className="p-3">
+                <StatusBanner>Loading events…</StatusBanner>
+              </div>
+            )}
+            {events.data && (
+              <EventFeed bin={bin} list={events.data} grouped={groupByRetry} nowMs={nowMs} />
+            )}
+          </div>
+
+          {events.data && events.data.events.length > 0 && (
+            <div className="shrink-0 border-t bg-card/40 px-3 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+              {`${events.data.events.length}${events.data.events.length >= 100 ? ' (latest 100)' : ''} events · seq #${events.data.latest_seq}`}
+            </div>
+          )}
+        </aside>
+
+        <EventDetailPane bin={bin} token={token} eventId={event} />
+      </div>
     </>
   )
 }
 
 /** Not "Clear", because "Clear Events" deletes them. */
-function ShowAllButton() {
-  const setSearch = useSetSearch()
+function ShowAllButton({ onClear }: { onClear: () => void }) {
   return (
-    <Button
-      variant="outline"
-      onClick={() => void setSearch({ verdict: undefined, webhook_id: undefined })}
-    >
+    <Button variant="outline" size="xs" onClick={onClear}>
       Show all events
     </Button>
   )
@@ -461,32 +777,46 @@ function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
       to="/"
       search={(prev: InspectorSearch) => ({ ...prev, event: ev.event_id })}
       resetScroll={false}
-      className="block space-y-1 px-3 py-2.5 outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:bg-muted"
+      className="block space-y-1 border-l-2 border-l-transparent px-3 py-2.5 outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:border-l-primary aria-[current=page]:bg-muted/80"
     >
       <div className="flex flex-wrap items-center gap-1.5">
         <VerdictBadge verdict={ev.sig_status} />
-        <ToneBadge tone={ev.response_status >= 400 ? 'warn' : 'neutral'}>
-          {ev.response_status}
-        </ToneBadge>
+        {ev.response_status >= 400 ? (
+          <ToneBadge tone="warn">{ev.response_status}</ToneBadge>
+        ) : (
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+            {ev.response_status}
+          </span>
+        )}
         {ev.retry && ev.retry.total_attempts > 1 && (
           <ToneBadge tone={ev.retry.stale_timestamp_reused ? 'warn' : 'neutral'}>
-            {`retry ${ev.retry.attempt_number}/${ev.retry.total_attempts}${ev.retry.stale_timestamp_reused ? ' (stale ts)' : ''}`}
+            {`${ev.retry.attempt_number}/${ev.retry.total_attempts}${ev.retry.stale_timestamp_reused ? ' stale' : ''}`}
           </ToneBadge>
         )}
-        <span className="ml-auto text-muted-foreground" title={formatIsoTime(ev.received_at)}>
+        <time
+          className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums"
+          dateTime={formatIsoTime(ev.received_at)}
+          title={formatIsoTime(ev.received_at)}
+        >
           {formatRelativeTime(ev.received_at, nowMs)}
-        </span>
+        </time>
       </div>
-      <div className="truncate font-mono">{ev.webhook_id ?? '(no webhook-id)'}</div>
-      <div className="flex flex-wrap gap-x-2 text-muted-foreground tabular-nums">
-        <span>{`#${ev.seq}`}</span>
+      <div className="truncate font-mono text-[13px] font-medium">
+        {ev.webhook_id ?? '(no webhook-id)'}
+      </div>
+      <div className="flex flex-wrap gap-x-2 text-[11px] text-muted-foreground tabular-nums">
+        <span className="font-mono">{`#${ev.seq}`}</span>
         {ev.cause ? (
-          <span className="text-foreground">{DIAGNOSTIC_TITLES[ev.cause]}</span>
+          <span className="truncate text-foreground/90">{DIAGNOSTIC_TITLES[ev.cause]}</span>
         ) : (
           <>
-            <span>{`skew ${skew === null ? 'n/a' : `${skew >= 0 ? '+' : ''}${skew.toFixed(1)}s`}`}</span>
-            <span>{`${ev.body_bytes} B`}</span>
-            <span>{ev.rotation_state}</span>
+            <span className="font-mono">
+              {`skew ${skew === null ? 'n/a' : `${skew >= 0 ? '+' : ''}${skew.toFixed(1)}s`}`}
+            </span>
+            <span className="font-mono">{`${ev.body_bytes} B`}</span>
+            {ev.rotation_state === 'DUAL_ROTATION_HEALTHY' && (
+              <span className="text-emerald-400">Dual rotation</span>
+            )}
           </>
         )}
       </div>
@@ -498,7 +828,7 @@ function EventFeed(props: {
   bin: string
   list: ListEventsResponse
   grouped: boolean
-  /** The time of the last refresh. Passing it makes the relative times advance on every one. */
+  /** The time of the last refresh or tick. Passing it makes relative times advance. */
   nowMs: number
 }) {
   const { bin, list, grouped, nowMs } = props
@@ -511,53 +841,110 @@ function EventFeed(props: {
       webhook_id && `"${webhook_id}" in the webhook-id`,
     ]
     return (
-      <Empty>
+      <Empty className="p-6">
         <EmptyHeader>
           <EmptyTitle>No events match the filters.</EmptyTitle>
           <EmptyDescription>
             {`This bin has events, but none with ${filters.filter(Boolean).join(' and ')}.`}
           </EmptyDescription>
         </EmptyHeader>
-        <ShowAllButton />
       </Empty>
     )
   }
-  if (list.events.length === 0) {
-    return (
-      <Empty>
-        <EmptyHeader>
-          <EmptyTitle>No webhook events captured yet.</EmptyTitle>
-          <EmptyDescription>
-            {`POST a Standard Webhooks event to /in/${bin === 'default' ? '' : `${bin}/`}<INGEST_TOKEN>.`}
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    )
-  }
-  if (!grouped) return list.events.map(row)
 
-  const groups = Map.groupBy(list.events, (ev) => ev.webhook_id)
-  const ungrouped = groups.get(null) ?? []
-  groups.delete(null)
+  if (list.events.length === 0) {
+    const starter = buildStarterCurl(window.location.origin, bin)
+    return (
+      <Empty className="items-stretch p-5 text-left">
+        <EmptyHeader className="items-start text-left">
+          <EmptyTitle>No webhook events captured yet.</EmptyTitle>
+          <EmptyDescription>Send a Standard Webhooks POST request to this bin:</EmptyDescription>
+        </EmptyHeader>
+        <CodeBlock copyLabel="Copy test curl">{starter}</CodeBlock>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Link
+            to="/playground"
+            search={(prev: InspectorSearch) => prev}
+            className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+          >
+            Open Playground →
+          </Link>
+        </div>
+      </Empty>
+    )
+  }
+
+  if (!grouped) {
+    return (
+      <ul className="divide-y divide-border/60">
+        {list.events.map((ev) => (
+          <li key={ev.event_id}>{row(ev)}</li>
+        ))}
+      </ul>
+    )
+  }
+
+  // Group only webhook-ids with 2+ visible events; keep single events and null IDs in order.
+  const counts = new Map<string, number>()
+  const groupedEvents = new Map<string, EventSummary[]>()
+  for (const ev of list.events) {
+    if (ev.webhook_id === null) continue
+    counts.set(ev.webhook_id, (counts.get(ev.webhook_id) ?? 0) + 1)
+    const bucket = groupedEvents.get(ev.webhook_id) ?? []
+    bucket.push(ev)
+    groupedEvents.set(ev.webhook_id, bucket)
+  }
+
+  const emitted = new Set<string>()
+  const items: Array<
+    | { kind: 'single'; ev: EventSummary }
+    | { kind: 'group'; webhookId: string; events: EventSummary[] }
+  > = []
+
+  for (const ev of list.events) {
+    if (ev.webhook_id !== null && (counts.get(ev.webhook_id) ?? 0) > 1) {
+      if (emitted.has(ev.webhook_id)) continue
+      emitted.add(ev.webhook_id)
+      items.push({
+        kind: 'group',
+        webhookId: ev.webhook_id,
+        events: groupedEvents.get(ev.webhook_id) ?? [],
+      })
+    } else {
+      items.push({ kind: 'single', ev })
+    }
+  }
+
   return (
-    <>
-      {[...groups].map(([webhookId, events]) => {
-        const stale = list.retry_chains.find(
-          (chain) => chain.webhook_id === webhookId,
-        )?.has_stale_timestamp_reuse
+    <ul className="divide-y divide-border/60">
+      {items.map((item) => {
+        if (item.kind === 'single') {
+          return <li key={item.ev.event_id}>{row(item.ev)}</li>
+        }
+        const chain = list.retry_chains.find((entry) => entry.webhook_id === item.webhookId)
+        const total = chain?.total_attempts ?? item.events.length
+        const label =
+          total > item.events.length
+            ? `${item.events.length} of ${total} shown`
+            : `${item.events.length} attempts`
         return (
-          <div key={webhookId} className="divide-y">
-            <div className="flex items-center justify-between gap-2 bg-background px-3 py-1.5">
-              <code className="truncate">{webhookId}</code>
-              <ToneBadge tone={stale ? 'warn' : 'neutral'}>
-                {`${events.length} attempt${events.length === 1 ? '' : 's'}${stale ? ' · stale ts reused' : ''}`}
+          <li key={`group:${item.webhookId}`} className="bg-card/20">
+            <div className="flex items-center justify-between gap-2 border-b border-border/50 bg-background/70 px-3 py-1.5">
+              <code className="truncate font-mono text-[11px] font-medium text-muted-foreground">
+                {item.webhookId}
+              </code>
+              <ToneBadge tone={chain?.has_stale_timestamp_reuse ? 'warn' : 'neutral'}>
+                {`${label}${chain?.has_stale_timestamp_reuse ? ' · stale ts' : ''}`}
               </ToneBadge>
             </div>
-            {events.map(row)}
-          </div>
+            <ul className="divide-y divide-border/40">
+              {item.events.map((ev) => (
+                <li key={ev.event_id}>{row(ev)}</li>
+              ))}
+            </ul>
+          </li>
         )
       })}
-      {ungrouped.map(row)}
-    </>
+    </ul>
   )
 }

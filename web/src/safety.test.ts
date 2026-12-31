@@ -4,7 +4,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { concatBytes, encodeBase64, encodeHex, encodeUtf8 } from '../../src/verify/base64.ts'
 import { verifyWebhook } from '../../src/verify/engine.ts'
 import type { LocalKey } from '../../src/verify/types.ts'
-import { buildCurlCommand, formatJsonPretty, parseHeaderLines } from './format.ts'
+import {
+  buildCurlCommand,
+  findIgnoredHeaderLines,
+  formatHeadersText,
+  formatJsonPretty,
+  formatRotationState,
+  ingestEndpointUrl,
+  parseHeaderLines,
+} from './format.ts'
 
 const KEY_BYTES = new Uint8Array(32).map((_, i) => (i + 23) & 0xff)
 const KEY_BYTES_ALT = new Uint8Array(32).map((_, i) => (i + 97) & 0xff)
@@ -239,5 +247,31 @@ describe('Inspector UI safety & offline Paste & Diagnose', () => {
     expect(svixRes.hints.map((h) => h.code)).toContain('LEGACY_SVIX_HEADERS_DETECTED')
 
     expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('formats rotation states, headers, ignored header lines, and ingest URLs', () => {
+    expect(formatRotationState('SINGLE_ACTIVE')).toBe('Single active')
+    expect(formatRotationState('DUAL_ROTATION_HEALTHY')).toBe('Dual rotation')
+    expect(formatRotationState('RETIRING_ONLY')).toBe('Retiring only')
+    expect(formatRotationState('STAGED_READY')).toBe('Staged only')
+    expect(formatRotationState('NONE')).toBe('None')
+
+    expect(
+      formatHeadersText([
+        ['webhook-id', 'msg_1'],
+        ['x-dup', 'a'],
+        ['x-dup', 'b'],
+      ]),
+    ).toBe('webhook-id: msg_1\nx-dup: a\nx-dup: b')
+
+    expect(findIgnoredHeaderLines('bad line\n\nwebhook-id: msg_1\n:empty-name')).toEqual([1, 4])
+    expect(findIgnoredHeaderLines(`-H 'webhook-id: msg_1' \\\n  bad-line`)).toEqual([])
+
+    expect(ingestEndpointUrl('https://wtf.test', 'default')).toBe(
+      'https://wtf.test/in/<INGEST_TOKEN>',
+    )
+    expect(ingestEndpointUrl('https://wtf.test', 'my bin')).toBe(
+      'https://wtf.test/in/my%20bin/<INGEST_TOKEN>',
+    )
   })
 })

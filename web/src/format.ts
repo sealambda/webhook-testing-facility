@@ -1,4 +1,5 @@
 import { encodeBase64, encodeUtf8 } from '../../src/verify/index.ts'
+import type { RotationState } from '../../src/verify/types.ts'
 
 /** Deeper levels get no more indentation, so a hostile `[[[[...` cannot fill the memory of the tab. */
 const MAX_INDENT_LEVELS = 32
@@ -127,4 +128,50 @@ export function formatRelativeTime(timestampMs: number, nowMs: number): string {
 
 export function formatIsoTime(timestampMs: number): string {
   return new Date(timestampMs).toISOString()
+}
+
+const ROTATION_LABELS: Record<RotationState, string> = {
+  SINGLE_ACTIVE: 'Single active',
+  DUAL_ROTATION_HEALTHY: 'Dual rotation',
+  RETIRING_ONLY: 'Retiring only',
+  STAGED_READY: 'Staged only',
+  NONE: 'None',
+}
+
+export function formatRotationState(state: RotationState): string {
+  return ROTATION_LABELS[state]
+}
+
+export function formatHeadersText(headers: readonly [string, string][]): string {
+  return headers.map(([name, value]) => `${name}: ${value}`).join('\n')
+}
+
+export function findIgnoredHeaderLines(text: string): number[] {
+  if (CURL_COMMAND.test(text)) return []
+  const ignored: number[] = []
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    if (line.trim().length === 0) continue
+    if (line.indexOf(':') <= 0) ignored.push(i + 1)
+  }
+  return ignored
+}
+
+export function ingestEndpointUrl(origin: string, bin: string): string {
+  const path = bin === 'default' ? '' : `${encodeURIComponent(bin)}/`
+  return `${origin}/in/${path}<INGEST_TOKEN>`
+}
+
+export function buildStarterCurl(origin: string, bin: string): string {
+  const url = ingestEndpointUrl(origin, bin)
+  const body = '{"type":"invoice.paid","amount":4200}'
+  return [
+    `curl -i -X POST '${url}'`,
+    `  -H 'Content-Type: application/json'`,
+    `  -H 'webhook-id: msg_test_001'`,
+    `  -H "webhook-timestamp: $(date +%s)"`,
+    `  -H 'webhook-signature: v1,<BASE64_HMAC_SHA256>'`,
+    `  --data-raw '${body}'`,
+  ].join(' \\\n')
 }

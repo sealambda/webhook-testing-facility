@@ -2,15 +2,20 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { EventDetail, EventSummary, FacilityConfigResponse } from '../../src/api.ts'
-import { encodeUtf8, verifyWebhook } from '../../src/verify/index.ts'
+import type {
+  EventDetail,
+  EventSummary,
+  FacilityConfigResponse,
+  RetryChainSummary,
+} from '../../src/api.ts'
+import { encodeBase64, encodeUtf8, verifyWebhook } from '../../src/verify/index.ts'
 import { createQueryClient } from './queries.ts'
 import { createAppRouter } from './router.tsx'
 
 const TOKEN = 'read-token-canary'
 const XSS = '<img src=x onerror="alert(1)"><script>alert(1)</script>'
 
-const summary = (id: string, seq: number): EventSummary => ({
+const summary = (id: string, seq: number, patch: Partial<EventSummary> = {}): EventSummary => ({
   seq,
   event_id: `evt_${id}`,
   received_at: 1_700_000_000_000,
@@ -26,20 +31,31 @@ const summary = (id: string, seq: number): EventSummary => ({
   cause: 'MISSING_WEBHOOK_ID',
   enc_mode: 'none',
   retry: null,
+  ...patch,
 })
 
-async function detail(id: string): Promise<EventDetail> {
-  const headers: [string, string][] = [['x-hostile', XSS]]
+async function detail(id: string, patch: Partial<EventDetail> = {}): Promise<EventDetail> {
+  const headers: [string, string][] = patch.headers ?? [['x-hostile', XSS]]
+  const rawUtf8 = patch.raw_body_utf8 ?? XSS
+  const rawBytes = encodeUtf8(rawUtf8)
   return {
     ...summary(id, 1),
     ephemeral_pub_b64: null,
     iv_b64: null,
     headers,
-    raw_body_b64: '',
-    raw_body_utf8: XSS,
+    raw_body_b64: patch.raw_body_b64 ?? encodeBase64(rawBytes),
+    raw_body_utf8: rawUtf8,
     is_valid_utf8: true,
-    verification: await verifyWebhook({ headers, rawBody: encodeUtf8(XSS), keys: [] }),
+    verification:
+      patch.verification ??
+      (await verifyWebhook({
+        headers,
+        rawBody: rawBytes,
+        keys: [],
+        receivedAtMs: 1_700_000_000_000,
+      })),
     retry_chain: null,
+    ...patch,
   }
 }
 
@@ -59,7 +75,15 @@ const config: FacilityConfigResponse = {
  * Answers like the Worker, behind Cloudflare Access if `access` is true. `hold` delays the detail of
  * one event until the function that it returns is called.
  */
-function stubApi({ access = false } = {}) {
+function stubApi(
+  options: {
+    access?: boolean
+    events?: EventSummary[]
+    retryChains?: RetryChainSummary[]
+    detailFor?: (id: string) => Promise<EventDetail | null>
+  } = {},
+) {
+  const { access = false } = options
   const requests: string[] = []
   let cleared = false
   let received = 2
@@ -82,16 +106,25 @@ function stubApi({ access = false } = {}) {
     }
     if (url.pathname.endsWith('/events')) {
       if (init.method === 'DELETE') cleared = true
-      const all = [summary('c', 3), summary('b', 2), summary('a', 1)].slice(3 - received)
+      const all =
+        options.events ?? [summary('c', 3), summary('b', 2), summary('a', 1)].slice(3 - received)
       const part = url.searchParams.get('webhook_id_contains') ?? ''
-      const events = cleared ? [] : all.filter((ev) => ev.webhook_id?.includes(part))
+      const events = cleared ? [] : all.filter((ev) => (ev.webhook_id ?? '').includes(part))
       if (!url.searchParams.has('since_seq')) await slowList
-      return Response.json({ events, retry_chains: [], latest_seq: cleared ? 0 : received })
+      return Response.json({
+        events,
+        retry_chains: options.retryChains ?? [],
+        latest_seq: cleared ? 0 : options.events ? options.events.length : received,
+      })
     }
     const id = url.pathname.split('/evt_')[1] ?? ''
     await held.get(id)
     if (cleared || id === 'gone') {
       return Response.json({ message: `Event "evt_${id}" was not found.` }, { status: 404 })
+    }
+    if (options.detailFor) {
+      const custom = await options.detailFor(id)
+      if (custom) return Response.json(custom)
     }
     return Response.json(await detail(id))
   })
@@ -143,14 +176,14 @@ afterEach(() => {
 })
 
 describe('Live Inspector', () => {
-  it('logs in, and keeps the token out of the URL and of every request path', async () => {
+  it('logs in, strips a Bearer prefix, and keeps the token out of the URL and request paths', async () => {
     const { requests } = stubApi()
     openApp('/')
     fireEvent.change(await screen.findByLabelText('READ_TOKEN'), { target: { value: 'wrong' } })
     fireEvent.click(screen.getByText('Connect'))
     expect((await screen.findByRole('alert')).textContent).toBe('Invalid or missing READ_TOKEN.')
 
-    fireEvent.change(input('READ_TOKEN'), { target: { value: TOKEN } })
+    fireEvent.change(input('READ_TOKEN'), { target: { value: `Bearer ${TOKEN}` } })
     fireEvent.click(screen.getByText('Connect'))
     fireEvent.click(await screen.findByText('msg_a'))
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
@@ -162,7 +195,7 @@ describe('Live Inspector', () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
     const { requests, receive } = stubApi()
     openApp('/')
-    fireEvent.click(await screen.findByText('Chaos Controls'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Response: 200' }))
     const autoRefresh = await screen.findByRole('checkbox', { name: 'Auto-refresh', checked: true })
     fireEvent.click(autoRefresh)
     vi.useFakeTimers()
@@ -172,6 +205,8 @@ describe('Live Inspector', () => {
     fireEvent.change(filter, { target: { value: 'half-typed' } })
     fireEvent.change(input('Delay (ms)'), { target: { value: '125' } })
 
+    // Let the 250ms search debounce settle before measuring idle polls.
+    await act(() => vi.advanceTimersByTimeAsync(350))
     const before = requests.length
     await act(() => vi.advanceTimersByTimeAsync(6_500))
     const polls = requests.slice(before)
@@ -181,7 +216,6 @@ describe('Live Inspector', () => {
 
     receive()
     await act(() => vi.advanceTimersByTimeAsync(3_500))
-    inFeed('msg_c')
     expect(input('webhook-id')).toBe(filter)
     expect(filter.value).toBe('half-typed')
     expect(document.activeElement).toBe(filter)
@@ -232,7 +266,7 @@ describe('Live Inspector', () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
     stubApi()
     openApp('/')
-    fireEvent.click(await screen.findByText('Chaos Controls'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Response: 200' }))
     expect(screen.queryByText('Chaos active.')).toBeNull()
     fireEvent.change(input('HTTP'), { target: { value: '503' } })
     fireEvent.click(screen.getByRole('checkbox', { name: 'Strict 401 on invalid' }))
@@ -240,9 +274,9 @@ describe('Live Inspector', () => {
     await screen.findByText('Chaos active.')
     screen.getByText('Senders get HTTP 503, or 401 if the signature is invalid.')
     expect(screen.queryByText('Apply Chaos')).toBeNull()
-    fireEvent.click(screen.getByText('Reset'))
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }))
     // The strict mode stays, because it can be the default of the facility.
-    await screen.findByText('Senders get HTTP 200, or 401 if the signature is invalid.')
+    await screen.findByRole('button', { name: 'Response: 200 · 401' })
     expect(screen.queryByText('Chaos active.')).toBeNull()
   })
 
@@ -276,9 +310,9 @@ describe('Live Inspector', () => {
     )
     expect(input('webhook-id').value).toBe('0123')
 
-    fireEvent.click(screen.getByText('Paste & Diagnose (Offline)'))
-    await screen.findByText('Demo presets:')
-    fireEvent.click(screen.getByText('Live Inspector'))
+    fireEvent.click(screen.getByRole('link', { name: 'Playground' }))
+    await screen.findByLabelText('Load example preset')
+    fireEvent.click(screen.getByRole('link', { name: 'Inspector' }))
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
     expect(window.location.pathname + window.location.search).toBe(link)
   })
@@ -299,8 +333,9 @@ describe('Live Inspector', () => {
     stubApi()
     openApp('/?event=evt_a')
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
-    fireEvent.click(screen.getByText('Clear Events'))
-    fireEvent.click(await screen.findByText('Delete events'))
+    fireEvent.click(screen.getByRole('button', { name: 'Facility actions' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear Events' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete events' }))
     await screen.findByText('No webhook events captured yet.')
     expect(window.location.search).toBe('')
     window.history.back()
@@ -350,13 +385,139 @@ describe('Live Inspector', () => {
     expect(screen.getByText(XSS).tagName).toBe('TD')
     expect(document.querySelector('img, script')).toBeNull()
   })
+
+  it('transfers an event to Playground without extra API requests', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { requests } = stubApi({
+      detailFor: async (id) =>
+        detail(id, {
+          headers: [
+            ['webhook-id', 'msg_transfer'],
+            ['webhook-timestamp', '1700000000'],
+            ['webhook-signature', 'v1,AAAA'],
+          ],
+          raw_body_utf8: '{"hello":"world"}',
+          raw_body_b64: encodeBase64(encodeUtf8('{"hello":"world"}')),
+        }),
+    })
+    openApp('/?event=evt_a')
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    const before = requests.length
+    fireEvent.click(screen.getByRole('button', { name: 'Open in Playground' }))
+    await screen.findByLabelText('Raw headers')
+    expect(input('Raw headers').value).toContain('webhook-id: msg_transfer')
+    expect(input('Raw body').value).toBe('{"hello":"world"}')
+    expect(input('Simulated arrival Unix sec').value).toBe('1700000000')
+    expect(requests.length).toBe(before)
+  })
+
+  it('shows unified verification details and signed content on the Verification tab', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi({
+      detailFor: async (id) =>
+        detail(id, {
+          headers: [
+            ['webhook-id', 'msg_verify'],
+            ['webhook-timestamp', '1700000000'],
+            ['webhook-signature', 'v1,AAAA'],
+          ],
+          raw_body_utf8: '{"ok":true}',
+          raw_body_b64: encodeBase64(encodeUtf8('{"ok":true}')),
+        }),
+    })
+    openApp('/?event=evt_a')
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    fireEvent.click(screen.getByRole('tab', { name: 'Verification' }))
+    await screen.findByText('Signature Tokens & Key Matches')
+    screen.getByText('Signed Content')
+    expect(document.querySelector('pre')?.textContent).toBe('msg_verify.1700000000.{"ok":true}')
+  })
+
+  it('groups only multi-attempt chains and links Retry Timeline rows', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const chain: RetryChainSummary = {
+      webhook_id: 'msg_retry',
+      total_attempts: 2,
+      first_received_at: 1_700_000_000_000,
+      latest_received_at: 1_700_000_005_000,
+      has_stale_timestamp_reuse: false,
+      attempts: [
+        {
+          event_id: 'evt_r1',
+          seq: 1,
+          attempt_number: 1,
+          received_at: 1_700_000_000_000,
+          backoff_delta_ms: null,
+          webhook_timestamp: '1700000000',
+          stale_timestamp_reused: false,
+          response_status: 500,
+          verdict: 'INVALID',
+        },
+        {
+          event_id: 'evt_r2',
+          seq: 2,
+          attempt_number: 2,
+          received_at: 1_700_000_005_000,
+          backoff_delta_ms: 5000,
+          webhook_timestamp: '1700000005',
+          stale_timestamp_reused: false,
+          response_status: 200,
+          verdict: 'INVALID',
+        },
+      ],
+    }
+    const events: EventSummary[] = [
+      summary('r2', 3, {
+        webhook_id: 'msg_retry',
+        retry: {
+          attempt_number: 2,
+          total_attempts: 2,
+          backoff_delta_ms: 5000,
+          stale_timestamp_reused: false,
+        },
+      }),
+      summary('null', 2, { webhook_id: null }),
+      summary('r1', 1, {
+        webhook_id: 'msg_retry',
+        response_status: 500,
+        retry: {
+          attempt_number: 1,
+          total_attempts: 2,
+          backoff_delta_ms: null,
+          stale_timestamp_reused: false,
+        },
+      }),
+      summary('solo', 0, { webhook_id: 'msg_solo' }),
+    ]
+    stubApi({
+      events,
+      retryChains: [chain],
+      detailFor: async (id) =>
+        detail(id, {
+          retry_chain: id === 'r1' || id === 'r2' ? chain : null,
+        }),
+    })
+    openApp('/?event=evt_r1')
+    await waitFor(() => expect(shownEvent()).toBe('evt_r1'))
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Group retries' }))
+    await within(document.querySelector('aside') ?? document.body).findByText('2 attempts')
+    expect(screen.queryByText('1 attempts')).toBeNull()
+    expect(screen.queryByText('1 attempt')).toBeNull()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Retries (2)' }))
+    fireEvent.click(await screen.findByRole('link', { name: '#2' }))
+    await waitFor(() => expect(shownEvent()).toBe('evt_r2'))
+  })
 })
 
-describe('Paste & Diagnose', () => {
+describe('Playground', () => {
   it('accepts a webhook that was signed now, and follows every edit', async () => {
     stubApi()
     openApp('/playground')
-    fireEvent.click(await screen.findByText('Valid v1'))
+    fireEvent.change(await screen.findByLabelText('Load example preset'), {
+      target: { value: 'valid' },
+    })
     await screen.findByRole('heading', { name: 'VALID: Signature matches primary' })
     // A preset must leave the form ready for the own webhook of the user.
     expect(input('Simulated arrival Unix sec').value).toBe('')
@@ -374,7 +535,9 @@ describe('Paste & Diagnose', () => {
   it('blames the key and not the age of an old webhook, and claims no probe that did not run', async () => {
     stubApi()
     openApp('/playground')
-    fireEvent.click(await screen.findByText('Valid v1'))
+    fireEvent.change(await screen.findByLabelText('Load example preset'), {
+      target: { value: 'valid' },
+    })
     await screen.findByRole('heading', { name: /^VALID/ })
     const headers = input('Raw headers')
     const valid = headers.value
@@ -393,7 +556,9 @@ describe('Paste & Diagnose', () => {
   it('says that the signature is correct when only the time is wrong', async () => {
     stubApi()
     openApp('/playground')
-    fireEvent.click(await screen.findByText('Valid v1'))
+    fireEvent.change(await screen.findByLabelText('Load example preset'), {
+      target: { value: 'valid' },
+    })
     await screen.findByRole('heading', { name: /^VALID/ })
     fireEvent.change(input('Simulated arrival Unix sec'), { target: { value: '1700000000' } })
     await screen.findByRole('heading', { name: 'INVALID: Timestamp in the future on arrival' })
@@ -404,7 +569,9 @@ describe('Paste & Diagnose', () => {
   it('works without a request, and keeps the draft while the other page is open', async () => {
     const { requests } = stubApi()
     openApp('/playground')
-    fireEvent.click(await screen.findByText('Hex Signature Bug'))
+    fireEvent.change(await screen.findByLabelText('Load example preset'), {
+      target: { value: 'hex_sig' },
+    })
     await screen.findByText('SIGNATURE_HEX_ENCODING_HINT')
     fireEvent.change(input('Signing secret'), { target: { value: 'whsec_typed' } })
     // The old result must not stay next to the new key.
@@ -412,9 +579,9 @@ describe('Paste & Diagnose', () => {
     expect(screen.queryByText('SIGNATURE_HEX_ENCODING_HINT')).toBeNull()
     expect(requests).toEqual([])
 
-    fireEvent.click(screen.getByText('Live Inspector'))
+    fireEvent.click(screen.getByRole('link', { name: 'Inspector' }))
     await screen.findByText('Connect to Facility')
-    fireEvent.click(screen.getByText('Paste & Diagnose (Offline)'))
+    fireEvent.click(screen.getByRole('link', { name: 'Playground' }))
     await screen.findByRole('heading', { name: 'INVALID: No usable local key' })
     expect(input('Signing secret').value).toBe('whsec_typed')
     expect(window.location.href + JSON.stringify({ ...window.sessionStorage })).not.toContain(
