@@ -23,7 +23,7 @@
   "exports": {
     "FacilityDO": { "type": "durable-object", "storage": "sqlite" }
   }
-  // The secrets and the optional variables are declared in src/env.d.ts and explained in README.md.
+  // src/env.d.ts declares the secrets and variables, and docs/reference/configuration.md explains them.
   // They are not listed in `secrets.required`, because the first deployment would then fail: the
   // Worker answers 503 until INGEST_TOKEN is set, and FACILITIES_JSON can replace all of them.
 }

@@ -116,8 +116,8 @@ async function readBodyWithCap(request: Request, maxBytes: number): Promise<Uint
   }
 }
 
-// The body and the headers come from `c.req.raw`: verification needs the exact bytes and the order
-// of the headers, so no Hono body or header helper may touch them.
+// The body comes from `c.req.raw`, because verification needs the exact bytes, so no Hono body helper
+// may touch it. The runtime gives the headers sorted, in lowercase, and with repeated ones joined.
 async function ingest(c: Context<AppEnv>): Promise<Response> {
   const { binId, ingestToken, keys } = c.var.creds
   if (!ingestToken) {

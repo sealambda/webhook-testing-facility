@@ -1,7 +1,7 @@
 /**
  * The secrets and variables that an operator sets, merged into the generated bindings of
  * `worker-configuration.d.ts`. All are optional: the Worker must answer safely without them.
- * README.md explains each one.
+ * docs/reference/configuration.md explains each one.
  */
 declare namespace Cloudflare {
   interface Env {

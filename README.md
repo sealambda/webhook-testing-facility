@@ -1,111 +1,124 @@
 # Webhook Testing Facility (WTF)
 
-A self-hosted **Standard Webhooks** receiver, verifier, and diagnostic inspector
-built on **Cloudflare Workers + SQLite Durable Objects** (Free Tier compatible).
+[![CI](https://github.com/sealambda/webhook-testing-facility/actions/workflows/ci.yml/badge.svg)](https://github.com/sealambda/webhook-testing-facility/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sealambda/webhook-testing-facility)
+Find out why a webhook signature does not verify.
 
-## Features
+WTF receives [Standard Webhooks](https://www.standardwebhooks.com/) on your own
+Cloudflare account. It keeps the exact bytes of every request body, checks the
+signature against your keys, and tests a failed signature for the usual sender
+mistakes.
 
-- **Exact Raw-Byte Verification:** Captures raw request bytes (`BLOB`) and
-  ordered `[name, value]` header tuples — never parses and re-stringifies before
-  HMAC-SHA256 verification.
-- **Full Rotation Matrix:** Evaluates every `(v1_token × local_key)` pair across
-  `active`, `retiring`, and `staged` keys (`SINGLE_ACTIVE`,
-  `DUAL_ROTATION_HEALTHY`, `RETIRING_ONLY`, `STAGED_READY`).
-- **Dual-Clock Skew Check:** Compares authoritative **Arrival Skew** (±300 s)
-  against **Live / Replay Skew** so stale replays are flagged without corrupting
-  original verification results.
-- **Root-Cause Failure Hints:** When a signature fails, read-only heuristic
-  probes pinpoint the exact bug without altering the `INVALID` verdict:
-  - `KEY_ENCODING_LITERAL_UTF8_HINT` — forgot to strip `whsec_` or Base64-decode
-    it
-  - `BODY_RESERIALIZED_HINT` — signed compact `JSON.stringify()` instead of raw
-    wire bytes
-  - `SIGNATURE_HEX_ENCODING_HINT` — sent 64-char hex instead of Base64
-  - `SIGNED_WITHOUT_METADATA_HINT` — signed body only instead of
-    `id.timestamp.body`
-  - `SIGNATURE_COMMA_DELIMITED_SUSPECTED` — joined multiple signatures with `,`
-    instead of space
-  - `LEGACY_SVIX_HEADERS_DETECTED` — sent `svix-*` headers instead of
-    `webhook-*`
-  - `TIMESTAMP_MILLISECONDS_DETECTED` — sent 13-digit Unix ms instead of seconds
-- **Chaos Mode & Retry-Chain Correlation:** Toggle HTTP status codes (`200`,
-  `202`, `204`, `400`, `401`, `429`, `500`, `503`), response delay
-  (`0..5000 ms`), and `strict_reject` (`401` on `INVALID`), and inspect retries
-  grouped by `webhook-id` with backoff deltas and stale-timestamp-reuse
-  warnings.
-- **Offline "Paste & Diagnose" Playground:** Runs `src/verify/` 100% locally in
-  the browser with zero network calls.
-- **Shareable Links:** The URL holds the facility, the selected event, and the
-  filters, but never a token. Whoever opens the link needs a `READ_TOKEN`.
-- **Single- or Multi-Facility Routing:** Works out of the box on
-  `/in/:ingestToken` and `/api/*`, and also supports isolated bins at
-  `/in/:binId/:ingestToken` and `/api/facilities/:binId/*`.
-- **Zero Server-Side Forwarding (No SSRF):** Strict `Content-Security-Policy`,
-  `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, zero
-  `innerHTML`, zero `console.log` in `src/`, and one runtime dependency in the
-  Worker ([Hono](https://hono.dev)).
+![The WTF inspector. A list of webhooks with their verdicts is on the left. The selected one reads "INVALID: Secret used without Base64-decoding" and explains how the sender built the signature.](docs/images/inspector.webp)
 
-## 60-Second Quickstart
+It is one Worker with a SQLite Durable Object, and it runs on the
+[Workers Free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
-### 1. Deploy to Cloudflare
+## What it shows you
 
-Click **Deploy to Cloudflare** above, or deploy from a clone. Use
-`pnpm run deploy`, because `pnpm deploy` is a different, built-in pnpm command:
+**The sender's mistake.** WTF tests an invalid webhook for the mistakes below.
+Where it can, it rebuilds the signature the wrong way: if the result matches,
+the cause is proven.
+
+| The inspector says                  | What the sender did                                                 |
+| ----------------------------------- | ------------------------------------------------------------------- |
+| Secret used without Base64-decoding | Used the `whsec_...` text as the key, not the bytes it encodes      |
+| Signed a re-serialized body         | Signed compact JSON, then sent different bytes                      |
+| Signed the body alone               | Left `webhook-id` and `webhook-timestamp` out of the signed content |
+| Signature sent as hex               | Encoded the signature as hex, not Base64                            |
+| Signatures joined with commas       | Separated several signatures with `,` and not with a space          |
+| Legacy `svix-*` headers             | Sent `svix-id` and the others, not `webhook-id`                     |
+| Timestamp in milliseconds           | Sent `webhook-timestamp` in milliseconds, not seconds               |
+
+[Diagnostics](docs/reference/diagnostics.md) lists every code and its fix.
+
+**Key rotation.** Each signature is checked against each of your active,
+retiring and staged keys, so you see which key the sender uses now.
+
+**Clock problems.** Only the age of a webhook on arrival counts toward the
+verdict. Its age now is shown separately, so a stored event does not turn
+invalid.
+
+**Retries.** Answer with an error status or a delay to make the sender retry.
+WTF groups the attempts by `webhook-id`, with the time between them, and warns
+when a retry reuses an old timestamp.
+
+## Try it locally
+
+You need Node.js 22.19 or later and [pnpm](https://pnpm.io/installation). You do
+not need a Cloudflare account.
 
 ```bash
+git clone https://github.com/sealambda/webhook-testing-facility.git
+cd webhook-testing-facility
 pnpm install
-pnpm run deploy
+printf 'INGEST_TOKEN=%s\nREAD_TOKEN=%s\nSIGNING_SECRETS=whsec_%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -base64 32)" > .dev.vars
+pnpm run dev
 ```
 
-### 2. Configure Secrets
+Open <http://localhost:5173/playground> and load an example. The playground
+verifies a pasted webhook in your browser and sends nothing over the network.
 
-Until `INGEST_TOKEN` and `READ_TOKEN` are set, the Worker refuses every webhook
-and every read. Generate the values and keep the shell open for the next step:
+![The WTF playground with the example "Re-serialized JSON Bug". Keys, headers and body are on the left, and the verdict with the signed content is on the right.](docs/images/playground.webp)
+
+The inspector, at <http://localhost:5173>, asks for the `READ_TOKEN` of
+`.dev.vars`.
+
+## Deploy
+
+### 1. Generate the secrets
+
+Keep this shell open for the next steps, and save the values in your password
+manager. Cloudflare does not show a secret again.
 
 ```bash
 INGEST_TOKEN="$(openssl rand -hex 32)"
 READ_TOKEN="$(openssl rand -hex 32)"
-SECRET="whsec_$(openssl rand -base64 32)" # or the secret of your sender
+SECRET="whsec_$(openssl rand -base64 32)" # or the signing secret of your sender
+
+printf '%s\n' "INGEST_TOKEN=$INGEST_TOKEN" "READ_TOKEN=$READ_TOKEN" "SIGNING_SECRETS=$SECRET"
+```
+
+- `INGEST_TOKEN` is part of the URL that your sender calls.
+- `READ_TOKEN` opens the inspector and the API.
+- `SIGNING_SECRETS` holds the keys that WTF verifies with.
+
+### 2. Deploy the Worker
+
+**With the button.** Cloudflare copies this repository to your GitHub or GitLab
+account, asks for the three values and deploys.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sealambda/webhook-testing-facility)
+
+**Or from a clone** of this repository. Use `pnpm run deploy`, because
+`pnpm deploy` is a different, built-in command.
+
+```bash
+pnpm install
+pnpm exec wrangler login
+pnpm run deploy
 
 printf %s "$INGEST_TOKEN" | pnpm exec wrangler secret put INGEST_TOKEN
 printf %s "$READ_TOKEN" | pnpm exec wrangler secret put READ_TOKEN
 printf %s "$SECRET" | pnpm exec wrangler secret put SIGNING_SECRETS
 ```
 
-`SIGNING_SECRETS` takes one of these forms:
+Until `INGEST_TOKEN` and `READ_TOKEN` are set, the Worker refuses every webhook
+and every read.
 
-- a comma-separated list, where a prefix sets the status:
-  `active:whsec_...,retiring:whsec_...`
-- a JSON array of `whsec_...` strings: the first is active, the others are
-  retiring
-- a JSON array of objects:
-  `[{"id":"primary","status":"active","secret":"whsec_..."}]`
+### 3. Send a test webhook
 
-The optional secret `FACILITIES_JSON` gives a facility its own tokens:
-`{"<binId>":{"ingest_token":"...","read_token":"...","signing_secrets":[...]}}`.
-A facility that it does not list uses the tokens above.
-
-Optional plaintext `vars` in `wrangler.jsonc`:
-
-- `MAX_BODY_BYTES` (default `"1048576"`, 1 MiB; at most `"7340032"`, 7 MiB,
-  because a Durable Object row holds 8 MB)
-- `STRICT_REJECT` (default `"false"` — returns `200` on invalid signatures;
-  `"true"` returns `401`)
-- `DEFAULT_MAX_EVENTS` (default `"1000"`)
-- `DEFAULT_RETENTION_DAYS` (default `"14"`)
-- `ALLOW_CF_ACCESS_AUTH` (default `"false"` — read the warning in
-  [SECURITY.md](SECURITY.md#operational-recommendations) first)
-
-### 3. Send & Inspect a Test Webhook
+Set `WTF_URL` to the address that the deployment printed.
 
 ```bash
 WTF_URL="https://<your-worker>.workers.dev"
 WEBHOOK_ID="msg_test_001"
 TS="$(date +%s)"
 BODY='{"type":"invoice.paid","amount":4200}'
-# Standard Webhooks v1 signature: strip `whsec_` and base64-decode the rest to get the key.
+
+# The key is the Base64-decoded part after `whsec_`. The signed content is `id.timestamp.body`.
 KEY="$(printf %s "${SECRET#whsec_}" | openssl base64 -d -A | od -An -vtx1 | tr -d ' \n')"
 SIG="$(printf '%s.%s.%s' "$WEBHOOK_ID" "$TS" "$BODY" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" -binary | openssl base64 -A)"
 
@@ -115,54 +128,56 @@ curl -i -X POST "$WTF_URL/in/$INGEST_TOKEN" \
   -H "webhook-timestamp: $TS" \
   -H "webhook-signature: v1,$SIG" \
   --data-raw "$BODY"
-
-# Inspect via API:
-curl -sS "$WTF_URL/api/events" -H "Authorization: Bearer $READ_TOKEN" | jq
 ```
 
-Or open the Worker URL in your browser and enter your `READ_TOKEN` (stored
-strictly in `sessionStorage`).
-
-## API Reference
-
-| Method   | Route                     | Auth                | Description                                                                                            |
-| -------- | ------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `GET`    | `/health`                 | None                | Liveness probe                                                                                         |
-| `POST`   | `/in/:ingestToken`        | Path token          | Ingest to `default` facility                                                                           |
-| `POST`   | `/in/:binId/:ingestToken` | Path token          | Ingest to isolated `:binId` facility                                                                   |
-| `GET`    | `/api/events`             | Bearer `READ_TOKEN` | List events (`since_seq`, `limit`, `webhook_id`, `webhook_id_contains`, `sig_status`) + `retry_chains` |
-| `GET`    | `/api/events/:eventId`    | Bearer `READ_TOKEN` | Full event detail (raw bytes b64/UTF-8, ordered headers, diagnostics, retry chain)                     |
-| `DELETE` | `/api/events`             | Bearer `READ_TOKEN` | Clear all events in the facility                                                                       |
-| `GET`    | `/api/config`             | Bearer `READ_TOKEN` | Read chaos/retention config + key metadata (never raw secrets)                                         |
-| `PATCH`  | `/api/config`             | Bearer `READ_TOKEN` | Update `chaos_status`, `response_delay_ms`, `strict_reject`, `max_events`, `retention_days`            |
-
-All `/api/*` endpoints also accept `/api/facilities/:binId/*` for multi-facility
-isolation.
-
-## Local Development & Verification
-
-`nix develop` gives the pinned toolchain: Node.js, pnpm, lefthook and the
-linters. Run `lefthook install` in it once per clone. Without Nix, Node.js 22.19
-or later and pnpm are enough for the commands below.
+The answer contains `"verdict":"VALID"`. Open `WTF_URL` in a browser and enter
+the `READ_TOKEN` to see the event, or read it with the API:
 
 ```bash
-pnpm install
-printf 'INGEST_TOKEN=%s\nREAD_TOKEN=%s\nSIGNING_SECRETS=whsec_%s\n' \
-  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -base64 32)" > .dev.vars
-pnpm run dev
+curl -sS "$WTF_URL/api/events" -H "Authorization: Bearer $READ_TOKEN"
 ```
 
-| Command              | What it does                                                                                       |
-| -------------------- | -------------------------------------------------------------------------------------------------- |
-| `pnpm run dev`       | Starts the Worker and the inspector locally with Vite, and reloads on a change                     |
-| `pnpm run check`     | Everything below; CI and the pre-push hook run it                                                  |
-| `pnpm run typecheck` | Generates the types of the bindings, then checks the Worker, the browser code and the Node.js code |
-| `pnpm run lint`      | Biome: format, lint and the security rules of [SECURITY.md](SECURITY.md)                           |
-| `pnpm run format`    | Biome again, but it fixes what it can                                                              |
-| `pnpm run knip`      | Finds unused files, exports and dependencies                                                       |
-| `pnpm run test`      | Tests of the verifier in Node.js, the inspector in jsdom, and the Worker in `workerd`              |
-| `nix flake check`    | Markdown, Nix, workflow and spelling checks shared by all Sealambda repositories                   |
+### 4. Connect your sender
+
+Register `https://<your-worker>.workers.dev/in/<INGEST_TOKEN>` as the webhook
+URL of your sender. If the sender creates the signing secret, store it with
+`pnpm exec wrangler secret put SIGNING_SECRETS`, or in the settings of the
+Worker in the Cloudflare dashboard.
+
+## Limits
+
+- WTF does not forward webhooks, to localhost or anywhere else. To replay one
+  yourself, use **Copy as curl** in the inspector and replace the URL, which
+  points at WTF. The command keeps the original timestamp, so a strict receiver
+  refuses it after 5 minutes.
+- It verifies symmetric `v1` signatures (HMAC-SHA256). It reports asymmetric
+  `v1a` and `v2a` signatures, and skips them.
+- It stores bodies and headers without encryption of its own. Anyone with the
+  `READ_TOKEN` or access to your Cloudflare account can read them.
+- The body is exact, but the headers are not. The Workers runtime gives them in
+  lowercase and sorted, and joins a repeated header with commas.
+
+## Documentation
+
+- [Configuration](docs/reference/configuration.md): secrets, variables, key
+  formats and several facilities in one Worker.
+- [HTTP API](docs/reference/api.md): every route, parameter and error.
+- [Diagnostics](docs/reference/diagnostics.md): verdicts, rotation states and
+  every code.
+- [Architecture](ARCHITECTURE.md): how it works, the threat model and the
+  non-goals.
+- [Security policy](SECURITY.md): how to report a vulnerability, and how to run
+  a facility safely.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[Apache-2.0](./LICENSE)
+[Apache-2.0](LICENSE). Copyright 2026
+[Sealambda GmbH](https://www.sealambda.com).
+
+WTF is an independent project. It is not affiliated with Cloudflare, Svix or the
+Standard Webhooks project.
