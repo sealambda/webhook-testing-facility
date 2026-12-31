@@ -1,0 +1,22 @@
+# Git hooks. The tools come from the Nix dev shell. Install once per clone, inside `nix develop`:
+# `lefthook install`. There is no `prepare` script, because the "Deploy to Cloudflare" build runs
+# `pnpm install` on an image without lefthook.
+extends:
+  - lefthook-commit-msg.yml
+
+pre-commit:
+  parallel: true
+  commands:
+    biome:
+      glob: "*.{ts,json,jsonc,css,html,grit}"
+      run: pnpm exec biome check --write --no-errors-on-unmatched --files-ignore-unknown=true {staged_files}
+      stage_fixed: true
+    format:
+      run: nix fmt -- --fail-on-change
+    secrets:
+      run: gitleaks git --staged --redact --no-banner
+
+pre-push:
+  commands:
+    check:
+      run: pnpm run check

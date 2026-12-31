@@ -1,0 +1,4 @@
+# Words that typos flags wrongly, as key and value.
+[default.extend-words]
+# A GitHub handle in .github/CODEOWNERS
+inpt = "inpt"

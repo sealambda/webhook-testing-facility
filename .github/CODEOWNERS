@@ -1,0 +1,5 @@
+# GitHub requests a review from these owners. A pull request can change the files that run its own
+# checks, so the workflows and the flake always need one. The owners are those of sealambda/fama.
+/.github/   @borgoat @inpt333 @NoobInTheNet
+/flake.nix  @borgoat @inpt333 @NoobInTheNet
+/flake.lock @borgoat @inpt333 @NoobInTheNet

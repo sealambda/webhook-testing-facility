@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  flake-check:
+    name: nix flake check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - run: nix flake check
+
+  # Types, lint, unused code, unit tests, tests in workerd, and a bundle of the Worker as
+  # `wrangler deploy` uploads it. Nothing is deployed and no secret is used.
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: nix develop --command bash -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check
+      - run: pnpm exec wrangler deploy --dry-run
+
+  secrets:
+    uses: sealambda/.github/.github/workflows/secrets.yml@c4726f8eae46a2eb248101243b408539f870716b # main
+    permissions:
+      contents: read
+
+  change-text:
+    if: github.event_name == 'pull_request'
+    uses: sealambda/.github/.github/workflows/change-text.yml@c4726f8eae46a2eb248101243b408539f870716b # main
+    permissions:
+      contents: read
+      pull-requests: read # The called workflow reads the title.
+
+  # The one required status check. It fails unless every job it needs succeeded, so a skipped or
+  # cancelled job cannot pass by omission. Only `change-text` may be skipped, and only on a push,
+  # because it runs for a pull request only.
+  ci:
+    name: ci
+    if: always()
+    needs: [flake-check, verify, secrets, change-text]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every needed job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: >-
+          echo "$NEEDS" | jq -e --arg event "$EVENT_NAME"
+          'to_entries | all(.[]; .value.result == "success"
+          or (.key == "change-text" and .value.result == "skipped" and $event == "push"))'
