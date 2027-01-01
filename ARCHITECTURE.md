@@ -66,6 +66,11 @@ same file, so a changed field fails the type check on both sides.
 - Inserting an event and deleting the oldest ones happen in one transaction.
 - The response delay runs in the Worker, so a slow answer does not block the
   facility.
+- A Worker cannot list its Durable Objects, so one more object of the same
+  class, named `:registry`, remembers the bins that received a webhook. The
+  Worker writes to it after it stores the event, and a failure there does not
+  affect the webhook. `/api/facilities` returns only the bins that the token can
+  read.
 - The columns `enc_mode`, `ephemeral_pub_b64` and `iv_b64` are reserved. Every
   event is stored as `plaintext`.
 

@@ -156,6 +156,11 @@ function parseFacilitiesMap(raw?: string): Record<string, RawFacilityEntry> | nu
   }
 }
 
+/** The facilities that FACILITIES_JSON names. */
+export function listConfiguredBins(env: Env): string[] {
+  return Object.keys(parseFacilitiesMap(env.FACILITIES_JSON) ?? {}).filter(isValidBinId)
+}
+
 export function resolveFacilityCredentials(env: Env, binId: string): FacilityCredentials {
   const facilities = parseFacilitiesMap(env.FACILITIES_JSON)
   if (facilities && Object.hasOwn(facilities, binId)) {

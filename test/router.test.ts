@@ -1,6 +1,6 @@
 import { exports } from 'cloudflare:workers'
-import { describe, expect, it } from 'vitest'
-import type { ListEventsResponse } from '../src/api.ts'
+import { describe, expect, it, vi } from 'vitest'
+import type { FacilitiesResponse, ListEventsResponse } from '../src/api.ts'
 import {
   TEST_BYTES_ACTIVE,
   TEST_INGEST_TOKEN,
@@ -83,6 +83,44 @@ describe('read authorization', () => {
         read_token_configured: true,
       })
     }
+  })
+})
+
+describe('list of facilities', () => {
+  const ingest = async (path: string) => {
+    const res = await exports.default.fetch(
+      await createSignedRequest({
+        url: `${ORIGIN}/in/${path}`,
+        signingKeys: [TEST_BYTES_ACTIVE],
+      }),
+    )
+    expect(res.status).toBe(200)
+  }
+  const list = async (token: string) => {
+    const res = await send('GET', '/api/facilities', token)
+    expect(res.status).toBe(200)
+    return ((await res.json()) as FacilitiesResponse).bins
+  }
+
+  it('names a bin after its first webhook, and only to a token that can read it', async () => {
+    await ingest(`listed-after-ingest/${TEST_INGEST_TOKEN}`)
+    await ingest(`${TEST_ISOLATED_BIN}/${TEST_ISOLATED_INGEST_TOKEN}`)
+    // A read must not add a bin, or every typo would stay in the list.
+    await send('GET', '/api/facilities/only-read/events', TEST_READ_TOKEN)
+
+    await vi.waitFor(async () =>
+      expect(await list(TEST_READ_TOKEN)).toContain('listed-after-ingest'),
+    )
+    const shared = await list(TEST_READ_TOKEN)
+    expect(shared[0]).toBe('default')
+    expect(shared).not.toContain(TEST_ISOLATED_BIN)
+    expect(shared).not.toContain('only-read')
+    expect(await list(TEST_ISOLATED_READ_TOKEN)).toEqual([TEST_ISOLATED_BIN])
+  })
+
+  it('needs a token', async () => {
+    await expectError(await send('GET', '/api/facilities'), 401, 'UNAUTHORIZED')
+    await expectError(await send('GET', '/api/facilities', 'wrong'), 401, 'UNAUTHORIZED')
   })
 })
 

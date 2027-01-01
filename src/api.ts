@@ -94,6 +94,11 @@ export interface FacilityConfigResponse extends FacilityConfig {
   configured_keys: { id: string; status: KeyStatus }[]
 }
 
+export interface FacilitiesResponse {
+  /** Only the bins that the token of the request can read. */
+  bins: string[]
+}
+
 export type AuthMethod = 'bearer' | 'cf_access' | 'none'
 
 export interface AuthStatus {

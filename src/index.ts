@@ -1,12 +1,19 @@
 import { type Context, Hono } from 'hono'
 import { createMiddleware } from 'hono/factory'
 import { methodNotAllowed } from 'hono/method-not-allowed'
-import type { AuthMethod, AuthStatus, FacilityConfig, FacilityConfigResponse } from './api.ts'
+import type {
+  AuthMethod,
+  AuthStatus,
+  FacilitiesResponse,
+  FacilityConfig,
+  FacilityConfigResponse,
+} from './api.ts'
 import {
   DEFAULT_BIN_ID,
   type FacilityCredentials,
   getEnvDefaults,
   isValidBinId,
+  listConfiguredBins,
   resolveFacilityCredentials,
 } from './config.ts'
 import { generateEventId, timingSafeEqualString } from './crypto-utils.ts'
@@ -58,6 +65,21 @@ function getFacilityStub(c: Context<AppEnv>): DurableObjectStub<FacilityDO> {
   return c.env.FACILITY_DO.getByName(c.var.creds.binId)
 }
 
+/**
+ * The Durable Object that remembers which bins exist, because a Worker cannot list its objects.
+ * No bin ID can contain a colon, so this name never collides with a facility.
+ */
+const REGISTRY_ID = ':registry'
+
+/** The bins that this isolate has registered, so only the first webhook of a bin costs a request. */
+const registeredBins = new Set<string>()
+
+async function registerBin(env: Cloudflare.Env, binId: string): Promise<void> {
+  if (binId === DEFAULT_BIN_ID || registeredBins.has(binId)) return
+  await env.FACILITY_DO.getByName(REGISTRY_ID).registerBin(binId)
+  registeredBins.add(binId)
+}
+
 function withKeyMetadata(
   config: FacilityConfig,
   creds: FacilityCredentials,
@@ -66,9 +88,12 @@ function withKeyMetadata(
   return { ...config, configured_keys: creds.keys.map(({ id, status }) => ({ id, status })) }
 }
 
-async function readAuthMethod(c: Context<AppEnv>): Promise<AuthMethod> {
+async function readAuthMethod(
+  c: Context<AppEnv>,
+  { readToken }: FacilityCredentials,
+): Promise<AuthMethod> {
   const bearer = /^Bearer\s+(\S+)$/i.exec(c.req.header('Authorization')?.trim() ?? '')?.[1]
-  if (bearer !== undefined && (await timingSafeEqualString(bearer, c.var.creds.readToken))) {
+  if (bearer !== undefined && (await timingSafeEqualString(bearer, readToken))) {
     return 'bearer'
   }
   if (
@@ -90,10 +115,11 @@ const resolveFacility = createMiddleware<AppEnv>(async (c, next) => {
   return next()
 })
 
+const unauthorized = () =>
+  errorResponse(401, 'UNAUTHORIZED', 'Missing or invalid Bearer READ_TOKEN.')
+
 const requireReadToken = createMiddleware<AppEnv>(async (c, next) => {
-  if ((await readAuthMethod(c)) === 'none') {
-    return errorResponse(401, 'UNAUTHORIZED', 'Missing or invalid Bearer READ_TOKEN.')
-  }
+  if ((await readAuthMethod(c, c.var.creds)) === 'none') return unauthorized()
   return next()
 })
 
@@ -160,6 +186,9 @@ async function ingest(c: Context<AppEnv>): Promise<Response> {
     verification,
   })
 
+  // After the event is stored, and not awaited: the list of bins must never fail or slow a webhook.
+  c.executionCtx.waitUntil(registerBin(c.env, binId))
+
   // The chaos delay runs in the Worker, so the Durable Object stays unblocked.
   if (stored.response_delay_ms > 0) {
     await scheduler.wait(stored.response_delay_ms)
@@ -186,7 +215,7 @@ const facilityApi = new Hono<AppEnv>()
 
 facilityApi.get('/auth/status', resolveFacility, async (c) => {
   const { binId, readToken } = c.var.creds
-  const method = await readAuthMethod(c)
+  const method = await readAuthMethod(c, c.var.creds)
   return jsonResponse({
     bin_id: binId,
     authorized: method !== 'none',
@@ -286,6 +315,24 @@ app.onError((err) => {
 app.get('/health', () => jsonResponse({ status: 'ok', service: 'webhook-testing-facility' }))
 app.post('/in/:ingestToken', resolveFacility, ingest)
 app.post('/in/:binId/:ingestToken', resolveFacility, ingest)
+app.get('/api/facilities', async (c) => {
+  const canRead = async (binId: string) =>
+    (await readAuthMethod(c, resolveFacilityCredentials(c.env, binId))) !== 'none'
+
+  const configured = new Set([DEFAULT_BIN_ID, ...listConfiguredBins(c.env)])
+  const bins: string[] = []
+  for (const binId of configured) {
+    if (await canRead(binId)) bins.push(binId)
+  }
+  // All other bins share one token. The registry ID is never configured, so it stands for them.
+  const canReadShared = await canRead(REGISTRY_ID)
+  if (canReadShared) {
+    const registered = await c.env.FACILITY_DO.getByName(REGISTRY_ID).listBins()
+    bins.push(...registered.filter((binId) => !configured.has(binId)))
+  }
+  if (!canReadShared && bins.length === 0) return unauthorized()
+  return jsonResponse({ bins } satisfies FacilitiesResponse)
+})
 app.route('/api/facilities/:binId', facilityApi)
 app.route('/api', facilityApi)
 

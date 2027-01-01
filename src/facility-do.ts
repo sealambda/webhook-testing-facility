@@ -22,6 +22,9 @@ import { evaluateSkew } from './verify/engine.ts'
 import type { Verdict, VerificationResult } from './verify/types.ts'
 
 const MS_PER_DAY = 86_400_000
+const BIN_KEY_PREFIX = 'bin:'
+// shortcut: bins beyond this are not listed, page the list when somebody has more.
+const MAX_LISTED_BINS = 200
 const ALLOWED_CHAOS_SET = new Set<number>(ALLOWED_CHAOS_STATUSES)
 
 export interface FacilityConfigPatch {
@@ -378,6 +381,16 @@ export class FacilityDO extends DurableObject {
     }
     const nextRun = Math.max(Date.now() + 1_000, oldest + retentionDays * MS_PER_DAY)
     await this.ctx.storage.setAlarm(nextRun)
+  }
+
+  /** Only the registry object of src/index.ts uses this and `listBins`. */
+  async registerBin(binId: string): Promise<void> {
+    await this.ctx.storage.put(BIN_KEY_PREFIX + binId, true)
+  }
+
+  async listBins(): Promise<string[]> {
+    const bins = await this.ctx.storage.list({ prefix: BIN_KEY_PREFIX, limit: MAX_LISTED_BINS })
+    return [...bins.keys()].map((key) => key.slice(BIN_KEY_PREFIX.length))
   }
 
   async ingestEvent(input: IngestEventInput): Promise<IngestEventResult> {

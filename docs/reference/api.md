@@ -14,10 +14,11 @@ The routes of the Worker. The response types are in
 | `DELETE` | `/api/events`          | `READ_TOKEN`   | Delete every event of the facility                   |
 | `GET`    | `/api/config`          | `READ_TOKEN`   | Read the settings, and the ID and status of each key |
 | `PATCH`  | `/api/config`          | `READ_TOKEN`   | [Change the settings](#change-the-settings)          |
+| `GET`    | `/api/facilities`      | Any read token | [List the facilities](#list-the-facilities)          |
 | `GET`    | `/api/auth/status`     | None           | Say whether the request is authorized                |
 | `GET`    | `/health`              | None           | Say that the Worker runs                             |
 
-These paths use the facility `default`. For
+Except for `/api/facilities`, these paths use the facility `default`. For
 [another facility](configuration.md#facilities), use `/in/:binId/:ingestToken`
 and `/api/facilities/:binId/*`.
 
@@ -76,6 +77,12 @@ verdict best, and `retry`, its place among the attempts with the same
   this request.
 - `retry_chain`, every attempt with the same `webhook-id`, or `null` without
   one.
+
+## List the facilities
+
+`GET /api/facilities` returns the bin IDs that the token can read, for example
+`{"bins": ["default", "team-a"]}`. The list holds `default`, the facilities of
+`FACILITIES_JSON`, and up to 200 others that have received a webhook.
 
 ## Change the settings
 
