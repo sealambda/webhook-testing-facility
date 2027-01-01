@@ -1,6 +1,15 @@
-import { exports } from 'cloudflare:workers'
+import { runInDurableObject } from 'cloudflare:test'
+import { env, exports } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
-import type { FacilitiesResponse, FacilityConfigResponse, KeyUpdate } from '../src/api.ts'
+import type {
+  EventDetail,
+  FacilitiesResponse,
+  FacilityConfigResponse,
+  KeyUpdate,
+  ListEventsResponse,
+  ReverifyResponse,
+  TestWebhookResponse,
+} from '../src/api.ts'
 import { validateKeys } from '../src/facility-do.ts'
 import { encodeBase64 } from '../src/verify/base64.ts'
 import {
@@ -62,6 +71,149 @@ describe('ingest token', () => {
     expect(second).not.toBe(first)
     expect((await ingest('rotated', first)).status).toBe(401)
     expect((await ingest('rotated', second)).status).toBe(200)
+  })
+})
+
+describe('keeping the old ingest token', () => {
+  it('accepts both tokens, and never returns the old one', async () => {
+    // The shared token of the Worker counts as the old one of a bin that used it.
+    const before = Date.now()
+    const replaced = await config('PUT', 'overlap/ingest-token?keep_old=true')
+    const hours = ((replaced.old_ingest_token_expires_at ?? 0) - before) / 3_600_000
+    expect(hours).toBeCloseTo(24, 1)
+    expect(JSON.stringify(replaced)).not.toContain(TEST_INGEST_TOKEN)
+    expect((await ingest('overlap', TEST_INGEST_TOKEN)).status).toBe(200)
+    expect((await ingest('overlap', replaced.ingest_token)).status).toBe(200)
+    expect((await ingest('overlap', '')).status).not.toBe(200)
+  })
+
+  it('stops the old token when its time is over', async () => {
+    await config('PUT', 'overlap-over/ingest-token?keep_old=true')
+    await runInDurableObject(env.FACILITY_DO.getByName(':registry'), (registry) =>
+      registry.saveCredentials('overlap-over', {
+        oldIngestToken: { token: TEST_INGEST_TOKEN, expiresAt: Date.now() - 1 },
+      }),
+    )
+    expect((await ingest('overlap-over', TEST_INGEST_TOKEN)).status).toBe(401)
+    expect((await config('GET', 'overlap-over/config')).old_ingest_token_expires_at).toBeNull()
+  })
+
+  it('stops every older token at once without `keep_old`, for a URL that leaked', async () => {
+    const second = await config('PUT', 'leaked/ingest-token?keep_old=true')
+    const third = await config('PUT', 'leaked/ingest-token')
+    expect(third.old_ingest_token_expires_at).toBeNull()
+    expect((await ingest('leaked', TEST_INGEST_TOKEN)).status).toBe(401)
+    expect((await ingest('leaked', second.ingest_token)).status).toBe(401)
+    expect((await ingest('leaked', third.ingest_token)).status).toBe(200)
+  })
+})
+
+async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await api(method, path, body)
+  expect(res.status).toBe(200)
+  return (await res.json()) as T
+}
+
+describe('test webhook', () => {
+  it('stores a valid webhook, whatever the sender would get as an answer', async () => {
+    for (const chaos_status of [503, 204]) {
+      await json('PATCH', 'test-webhook/config', { chaos_status, response_delay_ms: 5_000 })
+      const start = Date.now()
+      const sent = await json<TestWebhookResponse>('PUT', 'test-webhook/test-webhook')
+      expect(Date.now() - start).toBeLessThan(4_000)
+      expect(sent.verdict).toBe('VALID')
+      const detail = await json<EventDetail>('GET', `test-webhook/events/${sent.event_id}`)
+      expect(detail.response_status).toBe(chaos_status)
+    }
+    await expect.poll(listBins).toContain('test-webhook')
+  })
+
+  it('needs a key', async () => {
+    await config('PUT', 'test-no-key/keys', [])
+    const res = await api('PUT', 'test-no-key/test-webhook')
+    expect(res.status).toBe(409)
+    expect(await res.json()).toMatchObject({ error: 'NO_SIGNING_KEY' })
+  })
+})
+
+describe('verifying stored events again', () => {
+  const reverify = (bin: string, afterSeq = 0) =>
+    json<ReverifyResponse>('PUT', `${bin}/events/verification?after_seq=${afterSeq}`)
+
+  it('uses the keys of now and the time of the arrival', async () => {
+    const { ingest_token } = await config('PUT', 'again')
+    await json('PATCH', 'again/config', { strict_reject: true })
+    expect(await ingest('again', ingest_token, NEW_BYTES)).toMatchObject({
+      status: 401,
+      verdict: 'INVALID',
+    })
+    // As if it arrived a day ago, in time.
+    const aDay = 86_400
+    await runInDurableObject(env.FACILITY_DO.getByName('again'), async (_bin, { storage }) => {
+      const [row] = storage.sql.exec('SELECT * FROM events').toArray()
+      const old = await createSignedRequest({
+        url: 'https://wtf.test',
+        timestampSeconds: Math.floor(Number(row?.['received_at']) / 1000) - aDay,
+        signingKeys: [NEW_BYTES],
+      })
+      storage.sql.exec(
+        'UPDATE events SET received_at = received_at - ?, headers_json = ?, raw_body = ?',
+        aDay * 1000,
+        JSON.stringify([...old.headers]),
+        await old.arrayBuffer(),
+      )
+    })
+
+    await config('PUT', 'again/keys', [{ id: 'new', status: 'active', secret: NEW_SECRET }])
+    expect(await reverify('again')).toEqual({ checked: 1, changed: 1, next_after_seq: null })
+    const { events } = await json<ListEventsResponse>('GET', 'again/events?sig_status=VALID')
+    // The sender got a 401, and that does not change.
+    expect(events).toMatchObject([{ sig_status: 'VALID', cause: null, response_status: 401 }])
+    expect(await reverify('again')).toEqual({ checked: 1, changed: 0, next_after_seq: null })
+  })
+
+  it('continues after a full batch', async () => {
+    await config('PUT', 'batches')
+    for (let i = 0; i < 51; i += 1) await json('PUT', 'batches/test-webhook')
+    await config('PUT', 'batches/keys', [])
+    const first = await reverify('batches')
+    expect(first).toEqual({ checked: 50, changed: 50, next_after_seq: 50 })
+    expect(await reverify('batches', 50)).toEqual({ checked: 1, changed: 1, next_after_seq: null })
+  })
+})
+
+describe('deleting a bin', () => {
+  it('forgets the events, settings, token and keys, and the bin can come back', async () => {
+    const { ingest_token } = await config('PUT', 'deleted')
+    await config('PUT', 'deleted/keys', [{ id: 'new', status: 'active', secret: NEW_SECRET }])
+    await json('PATCH', 'deleted/config', { chaos_status: 202 })
+    expect((await ingest('deleted', ingest_token, NEW_BYTES)).status).toBe(202)
+
+    await json('DELETE', 'deleted')
+    expect(await listBins()).not.toContain('deleted')
+    expect((await ingest('deleted', ingest_token)).status).toBe(401)
+    expect((await json<ListEventsResponse>('GET', 'deleted/events')).events).toEqual([])
+    expect(await config('GET', 'deleted/config')).toMatchObject({
+      chaos_status: 200,
+      ingest_token: TEST_INGEST_TOKEN,
+      configured_keys: [{ id: 'primary' }, { id: 'previous' }, { id: 'next' }],
+    })
+    await json('DELETE', 'deleted')
+
+    // Listed again, or its events would be stored where nobody sees them.
+    expect((await ingest('deleted', TEST_INGEST_TOKEN)).status).toBe(200)
+    await expect.poll(listBins).toContain('deleted')
+  })
+
+  it('refuses a bin that the configuration of the Worker names', async () => {
+    for (const [bin, token] of [
+      ['default', TEST_READ_TOKEN],
+      [TEST_ISOLATED_BIN, TEST_ISOLATED_READ_TOKEN],
+    ] as const) {
+      const res = await api('DELETE', bin, undefined, token)
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ error: 'BIN_NOT_DELETABLE' })
+    }
   })
 })
 
@@ -146,9 +298,16 @@ describe('signing keys', () => {
   })
 })
 
-it.each(['', '/keys', '/ingest-token'])('PUT %s needs the token of that bin', async (path) => {
+it.each([
+  ['PUT', ''],
+  ['DELETE', ''],
+  ['PUT', '/keys'],
+  ['PUT', '/ingest-token'],
+  ['PUT', '/test-webhook'],
+  ['PUT', '/events/verification'],
+])('%s %s needs the token of that bin', async (method, path) => {
   for (const token of ['', TEST_INGEST_TOKEN, TEST_READ_TOKEN]) {
-    expect((await api('PUT', `${TEST_ISOLATED_BIN}${path}`, [], token)).status).toBe(401)
+    expect((await api(method, `${TEST_ISOLATED_BIN}${path}`, [], token)).status).toBe(401)
   }
   expect((await ingest(TEST_ISOLATED_BIN, TEST_ISOLATED_INGEST_TOKEN)).verdict).toBe('VALID')
 })

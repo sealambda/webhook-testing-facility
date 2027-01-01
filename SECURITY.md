@@ -16,12 +16,13 @@ follows. Only the latest commit of `main` receives security fixes.
 - **Use a long random `READ_TOKEN`.** Generate it with `openssl rand -hex 32`.
   If you also set `INGEST_TOKEN`, use a different value.
 - **Treat the ingest URL as a secret.** It contains the ingest token. Whoever
-  has it can store events, but cannot read them.
+  has it can store events, but cannot read them. If it leaks, replace it and
+  turn off **Keep the old URL working for 24 hours**.
 - **Treat the `READ_TOKEN` as full control of a facility.** Bodies and headers
   are stored without encryption by WTF, and the API returns them. This includes
   any credential that a sender puts in a header. The token also shows and
-  replaces the ingest URL, and changes the signing keys, but cannot read a
-  signing secret.
+  replaces the ingest URL, changes the signing keys, and deletes a facility. It
+  cannot read a signing secret, and cannot choose what the test webhook signs.
 - **Use test signing secrets.** A secret that you enter in the inspector is
   stored in a Durable Object, without encryption by WTF. Whoever can read the
   storage in your Cloudflare account can read it. A Worker secret, such as
@@ -33,7 +34,7 @@ follows. Only the latest commit of `main` receives security fixes.
   hostname of the Worker.** The Worker trusts the header
   `Cf-Access-Authenticated-User-Email` and does not verify the Access JWT. On a
   hostname without Access, such as `*.workers.dev`, anyone can send that header,
-  read every event, and change the ingest URL and the keys.
+  read every event, change the ingest URL and the keys, and delete bins.
 - **Remember that deleted data remains recoverable.** Cloudflare keeps up to 30
   days of recovery history for a SQLite Durable Object. It holds deleted events
   and removed signing secrets, so avoid live production payloads that must be

@@ -93,6 +93,8 @@ export interface ListEventsResponse {
 export interface FacilityConfigResponse extends FacilityConfig {
   /** Null until somebody creates one. Whoever can read the events may also see it. */
   ingest_token: string | null
+  /** While the ingest token before this one still works. Nobody can read that token. */
+  old_ingest_token_expires_at: number | null
   configured_keys: { id: string; status: KeyStatus }[]
 }
 
@@ -102,6 +104,20 @@ export interface KeyUpdate {
   status: KeyStatus
   /** Without it, the key with this id keeps its secret, because the API never returns one. */
   secret?: string
+}
+
+export interface TestWebhookResponse {
+  event_id: string
+  verdict: Verdict
+}
+
+/** One batch of `PUT /api/events/verification`. */
+export interface ReverifyResponse {
+  checked: number
+  /** How many of them have another verdict than before. */
+  changed: number
+  /** The `after_seq` of the next batch, or null after the last one. */
+  next_after_seq: number | null
 }
 
 export interface FacilitiesResponse {

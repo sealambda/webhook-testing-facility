@@ -6,6 +6,8 @@ import type {
   FacilityConfigResponse,
   KeyUpdate,
   ListEventsResponse,
+  ReverifyResponse,
+  TestWebhookResponse,
 } from '../../src/api.ts'
 
 const TOKEN_STORAGE_KEY = 'wtf_read_token'
@@ -85,10 +87,48 @@ export function createBin(binId: string, token: string): Promise<FacilityConfigR
   })
 }
 
-export function replaceIngestToken(binId: string, token: string): Promise<FacilityConfigResponse> {
-  return apiFetch<FacilityConfigResponse>(`${apiPrefix(binId)}/ingest-token`, token, {
+export function deleteBin(binId: string, token: string): Promise<{ bin_id: string }> {
+  return apiFetch<{ bin_id: string }>(`/api/facilities/${encodeURIComponent(binId)}`, token, {
+    method: 'DELETE',
+  })
+}
+
+export function replaceIngestToken(
+  binId: string,
+  token: string,
+  keepOld: boolean,
+): Promise<FacilityConfigResponse> {
+  return apiFetch<FacilityConfigResponse>(
+    `${apiPrefix(binId)}/ingest-token?keep_old=${keepOld}`,
+    token,
+    { method: 'PUT' },
+  )
+}
+
+export function sendTestWebhook(binId: string, token: string): Promise<TestWebhookResponse> {
+  return apiFetch<TestWebhookResponse>(`${apiPrefix(binId)}/test-webhook`, token, {
     method: 'PUT',
   })
+}
+
+/** Verifies every stored event with the current keys, one batch after the other. */
+export async function reverifyEvents(
+  binId: string,
+  token: string,
+): Promise<{ checked: number; changed: number }> {
+  const total = { checked: 0, changed: 0 }
+  let afterSeq: number | null = 0
+  while (afterSeq !== null) {
+    const batch: ReverifyResponse = await apiFetch<ReverifyResponse>(
+      `${apiPrefix(binId)}/events/verification?after_seq=${afterSeq}`,
+      token,
+      { method: 'PUT' },
+    )
+    total.checked += batch.checked
+    total.changed += batch.changed
+    afterSeq = batch.next_after_seq
+  }
+  return total
 }
 
 export function putKeys(

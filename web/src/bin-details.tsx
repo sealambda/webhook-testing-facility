@@ -3,25 +3,17 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import type { FacilityConfigResponse } from '../../src/api.ts'
 import { encodeBase64 } from '../../src/verify/index.ts'
-import { createBin, putKeys, replaceIngestToken } from './api.ts'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from './components/ui/alert-dialog.tsx'
+import { createBin, patchConfig, putKeys, replaceIngestToken, reverifyEvents } from './api.ts'
 import { Button } from './components/ui/button.tsx'
+import { Checkbox } from './components/ui/checkbox.tsx'
 import { Input } from './components/ui/input.tsx'
 import { Label } from './components/ui/label.tsx'
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from './components/ui/popover.tsx'
+import { ConfirmDialog } from './confirm-dialog.tsx'
 import { ingestEndpointUrl } from './format.ts'
 import { KeyRow, nextKeyId } from './key-row.tsx'
 import { type DraftKey, draftKey } from './playground-draft.ts'
-import { configQuery } from './queries.ts'
+import { configQuery, facilityKey } from './queries.ts'
 import { CopyButton, ErrorBanner, ToneBadge } from './report.tsx'
 
 /** A key that the Worker has, or a new one. Only a new one has a `secret`. */
@@ -30,7 +22,7 @@ type KeyDraft = DraftKey & { saved: boolean }
 function useReplaceIngestToken(bin: string, token: string) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: () => replaceIngestToken(bin, token),
+    mutationFn: (keepOld: boolean) => replaceIngestToken(bin, token, keepOld),
     onSuccess: (config) => queryClient.setQueryData(configQuery(bin, token).queryKey, config),
   })
 }
@@ -44,7 +36,7 @@ export function CreateIngestUrl({ bin, token }: { bin: string; token: string }) 
         size="sm"
         className="self-start"
         disabled={replace.isPending}
-        onClick={() => replace.mutate()}
+        onClick={() => replace.mutate(false)}
       >
         Create ingest URL
       </Button>
@@ -64,9 +56,11 @@ export function BinDetails(props: {
 }) {
   const { bin, token, config, onOpen } = props
   const queryClient = useQueryClient()
-  const [confirming, setConfirming] = useState(false)
+  const [confirming, setConfirming] = useState<'url' | 'verify' | 'limits' | null>(null)
+  const [keepOld, setKeepOld] = useState(true)
   // Not inside the popover, which forgets its state on a click outside. Null while nobody edits.
   const [keys, setKeys] = useState<KeyDraft[] | null>(null)
+  const [limits, setLimits] = useState<{ maxEvents?: string; retentionDays?: string }>({})
 
   const replace = useReplaceIngestToken(bin, token)
 
@@ -80,8 +74,29 @@ export function BinDetails(props: {
         ),
       ),
     onSuccess: (saved) => {
+      reverify.reset()
       queryClient.setQueryData(configQuery(bin, token).queryKey, saved)
       setKeys(null)
+    },
+  })
+
+  const reverify = useMutation({
+    mutationFn: () => reverifyEvents(bin, token),
+    // Also after an error, because the batches before it are saved.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: facilityKey(bin) }),
+  })
+
+  const maxEvents = limits.maxEvents ?? String(config?.max_events ?? '')
+  const retentionDays = limits.retentionDays ?? String(config?.retention_days ?? '')
+  const saveLimits = useMutation({
+    mutationFn: () =>
+      patchConfig(bin, token, {
+        max_events: Number(maxEvents),
+        retention_days: Number(retentionDays),
+      }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
+      setLimits({})
     },
   })
 
@@ -131,10 +146,18 @@ export function BinDetails(props: {
                       size="sm"
                       className="self-start"
                       disabled={replace.isPending}
-                      onClick={() => setConfirming(true)}
+                      onClick={() => {
+                        setKeepOld(true)
+                        setConfirming('url')
+                      }}
                     >
                       Replace URL
                     </Button>
+                    {config.old_ingest_token_expires_at !== null && (
+                      <p className="text-[11px] text-muted-foreground">
+                        {`The old URL also works until ${new Date(config.old_ingest_token_expires_at).toLocaleString()}.`}
+                      </p>
+                    )}
                     <ErrorBanner error={replace.error} />
                   </>
                 ) : (
@@ -163,21 +186,36 @@ export function BinDetails(props: {
                         ))}
                       </ul>
                     )}
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="self-start"
-                      onClick={() =>
-                        setKeys(
-                          config.configured_keys.map((key) => ({
-                            ...draftKey({ ...key, secret: '' }),
-                            saved: true,
-                          })),
-                        )
-                      }
-                    >
-                      Edit keys
-                    </Button>
+                    <div className="flex gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          setKeys(
+                            config.configured_keys.map((key) => ({
+                              ...draftKey({ ...key, secret: '' }),
+                              saved: true,
+                            })),
+                          )
+                        }
+                      >
+                        Edit keys
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={reverify.isPending}
+                        onClick={() => setConfirming('verify')}
+                      >
+                        {reverify.isPending ? 'Verifying…' : 'Verify stored events again'}
+                      </Button>
+                    </div>
+                    {reverify.data && (
+                      <p role="status" className="text-[11px] text-muted-foreground">
+                        {`Events verified: ${reverify.data.checked}. Verdicts changed: ${reverify.data.changed}.`}
+                      </p>
+                    )}
+                    <ErrorBanner error={reverify.error} />
                   </>
                 ) : (
                   <form
@@ -217,8 +255,8 @@ export function BinDetails(props: {
                       </Button>
                     </div>
                     <p className="text-[11px] text-muted-foreground">
-                      Copy a new secret before you save. Nobody can read it back. The keys apply to
-                      new webhooks, not to stored ones.
+                      Copy a new secret before you save. Nobody can read it back. Stored events keep
+                      their verdicts until you verify them again.
                     </p>
                     <ErrorBanner error={saveKeys.error} />
                     <div className="flex gap-1.5">
@@ -240,20 +278,56 @@ export function BinDetails(props: {
                 )}
               </div>
 
-              <div className="flex flex-col gap-1 border-t pt-2.5 text-muted-foreground">
-                <div className="flex justify-between">
-                  <span>Ring buffer</span>
-                  <span className="font-mono text-foreground tabular-nums">
-                    {config.max_events}
-                  </span>
+              <form
+                className="flex flex-col gap-1.5 border-t pt-2.5"
+                // The server validates.
+                noValidate
+                onSubmit={(ev) => {
+                  ev.preventDefault()
+                  const fewer =
+                    Number(maxEvents) < config.max_events ||
+                    Number(retentionDays) < config.retention_days
+                  if (fewer) setConfirming('limits')
+                  else saveLimits.mutate()
+                }}
+              >
+                <div className="flex items-end gap-1.5">
+                  <Label className="flex-1 flex-col items-start gap-1">
+                    Max events
+                    <Input
+                      className="w-full font-mono tabular-nums"
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={maxEvents}
+                      onChange={(ev) => setLimits({ ...limits, maxEvents: ev.target.value })}
+                    />
+                  </Label>
+                  <Label className="flex-1 flex-col items-start gap-1">
+                    Retention (days)
+                    <Input
+                      className="w-full font-mono tabular-nums"
+                      type="number"
+                      min={1}
+                      max={90}
+                      value={retentionDays}
+                      onChange={(ev) => setLimits({ ...limits, retentionDays: ev.target.value })}
+                    />
+                  </Label>
+                  <Button
+                    type="submit"
+                    variant="outline"
+                    disabled={
+                      saveLimits.isPending ||
+                      (Number(maxEvents) === config.max_events &&
+                        Number(retentionDays) === config.retention_days)
+                    }
+                  >
+                    Save limits
+                  </Button>
                 </div>
-                <div className="flex justify-between">
-                  <span>TTL retention</span>
-                  <span className="font-mono text-foreground tabular-nums">
-                    {`${config.retention_days}d`}
-                  </span>
-                </div>
-              </div>
+                <ErrorBanner error={saveLimits.error} />
+              </form>
             </>
           )}
 
@@ -293,30 +367,46 @@ export function BinDetails(props: {
         </PopoverContent>
       </Popover>
 
-      {/* Mounted outside the popover, so closing the popover never unmounts the dialog. */}
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{`Replace the ingest URL of bin "${bin}"?`}</AlertDialogTitle>
-            <AlertDialogDescription>
-              The old URL stops working at once. A sender that still uses it gets 401 until you give
-              it the new one. Stored events stay.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => {
-                setConfirming(false)
-                replace.mutate()
-              }}
-            >
-              Replace URL
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirming === 'url'}
+        onOpenChange={(open) => setConfirming(open ? 'url' : null)}
+        title={`Replace the ingest URL of bin "${bin}"?`}
+        description="Give your sender the new URL. A webhook to a URL that no longer works gets 401. Stored events stay."
+        action="Replace URL"
+        onConfirm={() => replace.mutate(keepOld)}
+      >
+        <div className="flex flex-col gap-1">
+          <Label>
+            <Checkbox checked={keepOld} onCheckedChange={setKeepOld} />
+            Keep the old URL working for 24 hours
+          </Label>
+          <p className="pl-6 text-[11px] text-muted-foreground">
+            Turn this off if the old URL leaked. It then stops at once.
+          </p>
+          {config && config.old_ingest_token_expires_at !== null && (
+            <p className="pl-6 text-[11px] text-amber-400">
+              The URL from before the last replacement still works now. It stops at once in both
+              cases.
+            </p>
+          )}
+        </div>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={confirming === 'verify'}
+        onOpenChange={(open) => setConfirming(open ? 'verify' : null)}
+        title={`Verify the stored events of bin "${bin}" again?`}
+        description="This replaces every verdict with one from the current keys. An event that only a removed key signed becomes invalid."
+        action="Verify again"
+        onConfirm={() => reverify.mutate()}
+      />
+      <ConfirmDialog
+        open={confirming === 'limits'}
+        onOpenChange={(open) => setConfirming(open ? 'limits' : null)}
+        title={`Keep fewer events in bin "${bin}"?`}
+        description="The events beyond the new limits are deleted at once. This cannot be undone."
+        action="Save limits"
+        onConfirm={() => saveLimits.mutate()}
+      />
     </>
   )
 }

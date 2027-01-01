@@ -7,6 +7,7 @@ import type {
   FacilitiesResponse,
   FacilityConfig,
   FacilityConfigResponse,
+  TestWebhookResponse,
 } from './api.ts'
 import {
   DEFAULT_BIN_ID,
@@ -23,6 +24,7 @@ import {
   validateConfigPatch,
   validateKeys,
 } from './facility-do.ts'
+import { buildTestWebhook } from './test-webhook.ts'
 import { concatBytes } from './verify/base64.ts'
 import { verifyWebhook } from './verify/engine.ts'
 import type { Verdict } from './verify/types.ts'
@@ -31,8 +33,15 @@ export { FacilityDO }
 
 type AppEnv = {
   Bindings: Cloudflare.Env
-  Variables: { creds: FacilityCredentials }
+  Variables: {
+    creds: FacilityCredentials
+    /** Whether the registry lists the bin. Set by `loadSavedCredentials`. */
+    registered: boolean
+  }
 }
+
+/** How long a replaced ingest token keeps working, if somebody asks for that. */
+const OLD_INGEST_TOKEN_MS = 24 * 3_600_000
 
 const VALID_VERDICTS = new Set<string>([
   'VALID',
@@ -82,13 +91,9 @@ function getRegistryStub(env: Cloudflare.Env): DurableObjectStub<FacilityDO> {
   return env.FACILITY_DO.getByName(REGISTRY_ID)
 }
 
-/** The bins that this isolate has registered, so only the first webhook of a bin writes them. */
-const registeredBins = new Set<string>()
-
-async function registerBin(env: Cloudflare.Env, binId: string): Promise<void> {
-  if (binId === DEFAULT_BIN_ID || registeredBins.has(binId)) return
-  await getRegistryStub(env).registerBin(binId)
-  registeredBins.add(binId)
+/** A bin that exists without the registry, so nobody can create or delete it. */
+function isFixedBin(env: Cloudflare.Env, binId: string): boolean {
+  return binId === DEFAULT_BIN_ID || listConfiguredBins(env).includes(binId)
 }
 
 function withCredentials(
@@ -98,6 +103,7 @@ function withCredentials(
   return {
     ...config,
     ingest_token: creds.ingestToken || null,
+    old_ingest_token_expires_at: creds.oldIngestToken?.expiresAt ?? null,
     // Only the id and the status of a key, never its `whsec_` secret.
     configured_keys: creds.keys.map(({ id, status }) => ({ id, status })),
   }
@@ -140,11 +146,16 @@ const requireReadToken = createMiddleware<AppEnv>(async (c, next) => {
 
 /**
  * Not part of `resolveFacility`, because only the routes that need the ingest token or the keys
- * should pay for the request. Not cached, so that a replaced token stops at once.
+ * should pay for the request. Not cached, so that a replaced token stops on time.
  */
 const loadSavedCredentials = createMiddleware<AppEnv>(async (c, next) => {
-  const { creds } = c.var
-  c.set('creds', { ...creds, ...(await getRegistryStub(c.env).getCredentials(creds.binId)) })
+  const { registered, credentials } = await getRegistryStub(c.env).getBin(c.var.creds.binId)
+  const creds = { ...c.var.creds, ...credentials }
+  if (creds.oldIngestToken && creds.oldIngestToken.expiresAt <= Date.now()) {
+    creds.oldIngestToken = null
+  }
+  c.set('creds', creds)
+  c.set('registered', registered)
   return next()
 })
 
@@ -167,10 +178,37 @@ async function readBodyWithCap(request: Request, maxBytes: number): Promise<Uint
   }
 }
 
+/** Verifies and stores a webhook that may enter the facility. */
+async function receive(c: Context<AppEnv>, headers: [string, string][], rawBody: Uint8Array) {
+  const { binId, keys } = c.var.creds
+  const receivedAt = Date.now()
+  const verification = await verifyWebhook({
+    headers,
+    rawBody,
+    keys,
+    receivedAtMs: receivedAt,
+    nowMs: receivedAt,
+  })
+  const stored = await getFacilityStub(c).ingestEvent({
+    binId,
+    eventId: generateEventId(),
+    receivedAt,
+    httpMethod: 'POST',
+    headers,
+    rawBody,
+    verification,
+  })
+  // After the event is stored, and not awaited: the list of bins must never fail or slow a webhook.
+  if (!c.var.registered && binId !== DEFAULT_BIN_ID) {
+    c.executionCtx.waitUntil(getRegistryStub(c.env).registerBin(binId))
+  }
+  return { stored, verification }
+}
+
 // The body comes from `c.req.raw`, because verification needs the exact bytes, so no Hono body helper
 // may touch it. The runtime gives the headers sorted, in lowercase, and with repeated ones joined.
 async function ingest(c: Context<AppEnv>): Promise<Response> {
-  const { binId, ingestToken, keys } = c.var.creds
+  const { ingestToken, oldIngestToken } = c.var.creds
   if (!ingestToken) {
     return errorResponse(
       503,
@@ -178,7 +216,11 @@ async function ingest(c: Context<AppEnv>): Promise<Response> {
       'This facility has no ingest token. Create its ingest URL in the inspector.',
     )
   }
-  if (!(await timingSafeEqualString(c.req.param('ingestToken') ?? '', ingestToken))) {
+  const provided = c.req.param('ingestToken') ?? ''
+  if (
+    !(await timingSafeEqualString(provided, ingestToken)) &&
+    !(await timingSafeEqualString(provided, oldIngestToken?.token ?? ''))
+  ) {
     return errorResponse(401, 'UNAUTHORIZED', 'Invalid ingest token.')
   }
 
@@ -192,27 +234,7 @@ async function ingest(c: Context<AppEnv>): Promise<Response> {
     )
   }
 
-  const receivedAt = Date.now()
-  const headers = [...c.req.raw.headers]
-  const verification = await verifyWebhook({
-    headers,
-    rawBody,
-    keys,
-    receivedAtMs: receivedAt,
-    nowMs: receivedAt,
-  })
-  const stored = await getFacilityStub(c).ingestEvent({
-    binId,
-    eventId: generateEventId(),
-    receivedAt,
-    httpMethod: c.req.method,
-    headers,
-    rawBody,
-    verification,
-  })
-
-  // After the event is stored, and not awaited: the list of bins must never fail or slow a webhook.
-  c.executionCtx.waitUntil(registerBin(c.env, binId))
+  const { stored, verification } = await receive(c, [...c.req.raw.headers], rawBody)
 
   // The chaos delay runs in the Worker, so the Durable Object stays unblocked.
   if (stored.response_delay_ms > 0) {
@@ -345,14 +367,62 @@ facilityApi.put(
   '/ingest-token',
   resolveFacility,
   requireReadToken,
-  async (c, next) => {
-    await getRegistryStub(c.env).saveCredentials(c.var.creds.binId, {
-      ingestToken: generateIngestToken(),
-    })
-    return next()
-  },
   loadSavedCredentials,
-  configResponse,
+  async (c) => {
+    const { creds } = c.var
+    const keepOld = c.req.query('keep_old') || 'false'
+    if (keepOld !== 'true' && keepOld !== 'false') {
+      return errorResponse(400, 'INVALID_QUERY', 'keep_old must be true or false.')
+    }
+    const change = {
+      ingestToken: generateIngestToken(),
+      // Null also stops the token of an earlier replacement.
+      oldIngestToken:
+        keepOld === 'true' && creds.ingestToken
+          ? { token: creds.ingestToken, expiresAt: Date.now() + OLD_INGEST_TOKEN_MS }
+          : null,
+    }
+    await getRegistryStub(c.env).saveCredentials(creds.binId, change)
+    c.set('creds', { ...creds, ...change })
+    return configResponse(c)
+  },
+)
+
+/** Stores a signed webhook as if a sender had sent it. No request leaves the Worker. */
+facilityApi.put(
+  '/test-webhook',
+  resolveFacility,
+  requireReadToken,
+  loadSavedCredentials,
+  async (c) => {
+    const webhook = await buildTestWebhook(c.var.creds.keys, Date.now())
+    if (!webhook) {
+      return errorResponse(
+        409,
+        'NO_SIGNING_KEY',
+        'This facility has no usable signing key. Add one, then send the test webhook.',
+      )
+    }
+    const { stored } = await receive(c, webhook.headers, webhook.rawBody)
+    return jsonResponse({
+      event_id: stored.event_id,
+      verdict: stored.verdict,
+    } satisfies TestWebhookResponse)
+  },
+)
+
+facilityApi.put(
+  '/events/verification',
+  resolveFacility,
+  requireReadToken,
+  loadSavedCredentials,
+  async (c) => {
+    const afterSeq = c.req.query('after_seq') || '0'
+    if (!/^[0-9]+$/.test(afterSeq)) {
+      return errorResponse(400, 'INVALID_QUERY', 'after_seq must be a non-negative integer.')
+    }
+    return jsonResponse(await getFacilityStub(c).reverifyEvents(Number(afterSeq), c.var.creds.keys))
+  },
 )
 
 const app = new Hono<AppEnv>()
@@ -401,7 +471,7 @@ app.put(
   requireReadToken,
   async (c, next) => {
     const { binId } = c.var.creds
-    if (binId !== DEFAULT_BIN_ID && !listConfiguredBins(c.env).includes(binId)) {
+    if (!isFixedBin(c.env, binId)) {
       await getRegistryStub(c.env).createBin(binId, generateIngestToken())
     }
     return next()
@@ -409,6 +479,20 @@ app.put(
   loadSavedCredentials,
   configResponse,
 )
+app.delete('/api/facilities/:binId', resolveFacility, requireReadToken, async (c) => {
+  const { binId } = c.var.creds
+  if (isFixedBin(c.env, binId)) {
+    return errorResponse(
+      409,
+      'BIN_NOT_DELETABLE',
+      'The bin "default" and the bins of FACILITIES_JSON cannot be deleted. Clear the events instead.',
+    )
+  }
+  // The registry first, so that the ingest URL of the bin stops. A second try repeats both steps.
+  await getRegistryStub(c.env).removeBin(binId)
+  await getFacilityStub(c).deleteBin()
+  return jsonResponse({ bin_id: binId, deleted: true })
+})
 app.route('/api/facilities/:binId', facilityApi)
 app.route('/api', facilityApi)
 

@@ -74,8 +74,9 @@ same file, so a changed field fails the type check on both sides.
 - The registry also holds the ingest token and the signing keys that the
   inspector saved for a bin. Each of the two wins over the secret of the Worker.
   The Worker asks for them on every webhook and does not cache them, so a
-  replaced token stops at once. They are not in the object of the bin, because a
-  request with a wrong token would then create a database for any bin ID.
+  replaced token stops at once, or after 24 hours if the operator chose that.
+  They are not in the object of the bin, because a request with a wrong token
+  would then create a database for any bin ID.
 - The columns `enc_mode`, `ephemeral_pub_b64` and `iv_b64` are reserved. Every
   event is stored as `plaintext`.
 

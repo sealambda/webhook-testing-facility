@@ -21,7 +21,7 @@ export interface HintContext {
 
 const COMMA_DELIMITED_SIG_RE = /v\d+[a-z]*,[^,\s]+,v\d+[a-z]*,/
 
-async function hmacSha256(keyBytes: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
+export async function hmacSha256(keyBytes: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
   const keyBuf = keyBytes.slice()
   const msgBuf = message.slice()
   const cryptoKey = await crypto.subtle.importKey(

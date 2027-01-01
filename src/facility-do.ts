@@ -8,6 +8,7 @@ import {
   type ListEventsResponse,
   type RetryChainAttempt,
   type RetryChainSummary,
+  type ReverifyResponse,
 } from './api.ts'
 import {
   DEFAULT_BIN_ID,
@@ -18,9 +19,10 @@ import {
   type SavedCredentials,
   VALID_KEY_STATUSES,
 } from './config.ts'
-import { decodeBase64Strict, decodeUtf8, encodeBase64 } from './verify/base64.ts'
+import { decodeSecret } from './crypto-utils.ts'
+import { decodeUtf8, encodeBase64 } from './verify/base64.ts'
 import { findCause } from './verify/cause.ts'
-import { evaluateSkew } from './verify/engine.ts'
+import { evaluateSkew, verifyWebhook } from './verify/engine.ts'
 import type { KeyStatus, LocalKey, Verdict, VerificationResult } from './verify/types.ts'
 
 const MS_PER_DAY = 86_400_000
@@ -28,6 +30,9 @@ const BIN_KEY_PREFIX = 'bin:'
 const CREDENTIALS_KEY_PREFIX = 'credentials:'
 const MAX_KEYS = 10
 const MAX_KEY_ID_LENGTH = 64
+// One request verifies at most this much, because the Free plan limits the CPU time of a request.
+const REVERIFY_MAX_EVENTS = 50
+const REVERIFY_MAX_BYTES = 4 * 1_048_576
 // shortcut: bins beyond this are not listed, page the list when somebody has more.
 const MAX_LISTED_BINS = 200
 const ALLOWED_CHAOS_SET = new Set<number>(ALLOWED_CHAOS_STATUSES)
@@ -238,7 +243,7 @@ export function validateKeys(raw: unknown, current: readonly LocalKey[]): LocalK
     const saved = current.filter((key) => key.id === id)
     const secret = entry.secret ?? (saved.length === 1 ? saved[0]?.secret : undefined)
     const trimmed = typeof secret === 'string' ? secret.trim() : ''
-    if (!trimmed.startsWith('whsec_') || !decodeBase64Strict(trimmed.slice(6))?.length) {
+    if (!decodeSecret(trimmed)) {
       throw new ConfigValidationError(
         `The secret of key "${id}" must be "whsec_" followed by standard Base64.`,
       )
@@ -423,7 +428,7 @@ export class FacilityDO extends DurableObject {
     await this.ctx.storage.setAlarm(nextRun)
   }
 
-  // Only the registry object of src/index.ts uses the methods from here to `saveCredentials`.
+  // Only the registry object of src/index.ts uses the methods from here to `removeBin`.
 
   async registerBin(binId: string): Promise<void> {
     await this.ctx.storage.put(BIN_KEY_PREFIX + binId, true)
@@ -440,16 +445,25 @@ export class FacilityDO extends DurableObject {
     await this.saveCredentials(binId, { ingestToken })
   }
 
-  async getCredentials(binId: string): Promise<SavedCredentials> {
-    return (await this.ctx.storage.get<SavedCredentials>(CREDENTIALS_KEY_PREFIX + binId)) ?? {}
+  async getBin(binId: string): Promise<{ registered: boolean; credentials: SavedCredentials }> {
+    const credentialsKey = CREDENTIALS_KEY_PREFIX + binId
+    const saved = await this.ctx.storage.get<unknown>([BIN_KEY_PREFIX + binId, credentialsKey])
+    return {
+      registered: saved.has(BIN_KEY_PREFIX + binId),
+      credentials: (saved.get(credentialsKey) as SavedCredentials | undefined) ?? {},
+    }
   }
 
   async saveCredentials(binId: string, patch: SavedCredentials): Promise<void> {
-    const saved = await this.getCredentials(binId)
+    const { credentials } = await this.getBin(binId)
     await this.ctx.storage.put({
       [BIN_KEY_PREFIX + binId]: true,
-      [CREDENTIALS_KEY_PREFIX + binId]: { ...saved, ...patch },
+      [CREDENTIALS_KEY_PREFIX + binId]: { ...credentials, ...patch },
     })
+  }
+
+  async removeBin(binId: string): Promise<void> {
+    await this.ctx.storage.delete([BIN_KEY_PREFIX + binId, CREDENTIALS_KEY_PREFIX + binId])
   }
 
   async ingestEvent(input: IngestEventInput): Promise<IngestEventResult> {
@@ -761,6 +775,65 @@ export class FacilityDO extends DurableObject {
     })
     await this.ctx.storage.deleteAlarm()
     return { deleted }
+  }
+
+  /** Deletes the events, the settings and the alarm of this bin. */
+  async deleteBin(): Promise<void> {
+    await this.ctx.storage.deleteAll()
+    // This object stays in memory, and the constructor does not run again for the next webhook.
+    this.initSchema()
+  }
+
+  /**
+   * Replaces the verdicts of one batch of events with those of `keys`. The response status stays,
+   * because it is what the sender got.
+   */
+  async reverifyEvents(afterSeq: number, keys: LocalKey[]): Promise<ReverifyResponse> {
+    const batch = this.sql
+      .exec(
+        'SELECT seq, body_bytes FROM events WHERE seq > ? ORDER BY seq LIMIT ?',
+        afterSeq,
+        REVERIFY_MAX_EVENTS,
+      )
+      .toArray() as unknown as { seq: number; body_bytes: number }[]
+    let checked = 0
+    let changed = 0
+    let bytes = 0
+    let lastSeq = afterSeq
+
+    for (const { seq, body_bytes } of batch) {
+      bytes += body_bytes
+      if (checked > 0 && bytes > REVERIFY_MAX_BYTES) break
+      checked += 1
+      lastSeq = seq
+      const [row] = this.sql
+        .exec('SELECT * FROM events WHERE seq = ?', seq)
+        .toArray() as unknown as EventRow[]
+      // Deleted while the event before it was verified.
+      if (!row) continue
+
+      const verification = await verifyWebhook({
+        headers: JSON.parse(row.headers_json) as [string, string][],
+        rawBody: toUint8Array(row.raw_body),
+        keys,
+        // Both clocks as on arrival, or every old event would be expired.
+        receivedAtMs: row.received_at,
+        nowMs: row.received_at,
+      })
+      const report = JSON.stringify(verification)
+      // The Free plan also limits the rows written per day.
+      if (report === row.verification_json) continue
+      if (verification.verdict !== row.sig_status) changed += 1
+      this.sql.exec(
+        'UPDATE events SET verification_json = ?, sig_status = ? WHERE seq = ?',
+        report,
+        verification.verdict,
+        seq,
+      )
+    }
+
+    const isLast = checked === batch.length && batch.length < REVERIFY_MAX_EVENTS
+    return { checked, changed, next_after_seq: isLast ? null : lastSeq }
   }
 
   override async alarm(): Promise<void> {

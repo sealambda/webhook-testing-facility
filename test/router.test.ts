@@ -159,6 +159,8 @@ describe('routing errors', () => {
     ['PATCH', '/api/config', '{', 'INVALID_JSON'],
     ['PATCH', '/api/config', '{"max_events":0}', 'INVALID_CONFIG'],
     ['PUT', '/api/keys', '{', 'INVALID_JSON'],
+    ['PUT', '/api/ingest-token?keep_old=yes', undefined, 'INVALID_QUERY'],
+    ['PUT', '/api/events/verification?after_seq=x', undefined, 'INVALID_QUERY'],
     ['PUT', '/api/facilities/bad!bin', undefined, 'INVALID_BIN_ID'],
     ['GET', '/api/facilities/bad!bin/auth/status', undefined, 'INVALID_BIN_ID'],
   ])('%s %s with body %s is a 400', async (method, path, body, error) => {

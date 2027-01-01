@@ -24,12 +24,16 @@ interface RawFacilityEntry {
 export interface FacilityCredentials {
   binId: string
   ingestToken: string
+  /** The token before the last replacement, if the operator chose to keep it for a while. */
+  oldIngestToken: { token: string; expiresAt: number } | null
   readToken: string
   keys: LocalKey[]
 }
 
 /** What the inspector saved for a bin. Each value wins over the secret of the Worker. */
-export type SavedCredentials = Partial<Pick<FacilityCredentials, 'ingestToken' | 'keys'>>
+export type SavedCredentials = Partial<
+  Pick<FacilityCredentials, 'ingestToken' | 'oldIngestToken' | 'keys'>
+>
 
 export function isValidBinId(binId: string): boolean {
   return BIN_ID_RE.test(binId)
@@ -171,6 +175,7 @@ export function resolveFacilityCredentials(env: Env, binId: string): FacilityCre
     return {
       binId,
       ingestToken: typeof entry?.ingest_token === 'string' ? entry.ingest_token : '',
+      oldIngestToken: null,
       readToken: typeof entry?.read_token === 'string' ? entry.read_token : '',
       keys: parseSigningSecrets(entry?.signing_secrets),
     }
@@ -179,6 +184,7 @@ export function resolveFacilityCredentials(env: Env, binId: string): FacilityCre
   return {
     binId,
     ingestToken: typeof env.INGEST_TOKEN === 'string' ? env.INGEST_TOKEN : '',
+    oldIngestToken: null,
     readToken: typeof env.READ_TOKEN === 'string' ? env.READ_TOKEN : '',
     keys: parseSigningSecrets(env.SIGNING_SECRETS),
   }

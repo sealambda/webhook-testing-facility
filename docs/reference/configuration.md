@@ -8,11 +8,14 @@ from secrets and from plaintext variables.
 
 The inspector shows both under **Details**:
 
-- **Ingest URL.** It ends in a token of 22 random characters. A new one replaces
-  the old one at once, and the old URL then answers 401.
+- **Ingest URL.** It ends in a token of 22 random characters. When you replace
+  it, the old URL works for 24 more hours, or stops at once if you turn that
+  off. After that it answers 401. Only the last old URL is kept.
 - **Signing keys.** A facility has up to 10, each with an ID, a
   [status](#signing-secrets) and a secret. Nobody can read a saved secret back.
-  A change applies to new webhooks, and stored verdicts stay as they are.
+  A change applies to new webhooks. **Verify stored events again** replaces the
+  stored verdicts with those of the current keys, as of the arrival of each
+  event.
 
 The ingest token and the list of keys are each saved for one facility. A saved
 value wins over the secret of the Worker, also after you change that secret.
@@ -92,8 +95,9 @@ when a facility is first used. After that, change the
 
 ## Facility settings
 
-Change them with [`PATCH /api/config`](api.md#change-the-settings). The
-inspector changes the first three under **Response**.
+The inspector changes the first three under **Response** and the others under
+**Details**. The API changes them with
+[`PATCH /api/config`](api.md#change-the-settings).
 
 | Name                | Default | Values                                                 | Description                                                                |
 | ------------------- | ------- | ------------------------------------------------------ | -------------------------------------------------------------------------- |
@@ -116,7 +120,11 @@ letters, digits, `_` or `-`.
 
 The inspector lists the facilities that your token can read. One that is not in
 `FACILITIES_JSON` appears when you create it or after its first webhook, and
-stays in the list.
+stays in the list until you delete it.
+
+**Delete Bin** deletes the events, the settings, the ingest URL and the keys of
+a facility. `default` and the facilities of `FACILITIES_JSON` cannot be deleted.
+A webhook with the shared `INGEST_TOKEN` creates a deleted facility again.
 
 By default every facility has the same read token, so whoever can read one can
 read all of them. `FACILITIES_JSON` gives a facility its own:

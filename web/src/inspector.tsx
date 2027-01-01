@@ -17,21 +17,18 @@ import {
   type FacilityConfigResponse,
   type ListEventsResponse,
 } from '../../src/api.ts'
-import { clearEvents, fetchAuthStatus, patchConfig, setStoredToken } from './api.ts'
+import {
+  clearEvents,
+  deleteBin,
+  fetchAuthStatus,
+  patchConfig,
+  sendTestWebhook,
+  setStoredToken,
+} from './api.ts'
 import { AppHeader } from './app-header.tsx'
 import { useAppState } from './app-state.tsx'
 import { BinDetails, CreateIngestUrl } from './bin-details.tsx'
 import { Alert, AlertAction, AlertDescription, AlertTitle } from './components/ui/alert.tsx'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from './components/ui/alert-dialog.tsx'
 import { Button, buttonVariants } from './components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card.tsx'
 import { Checkbox } from './components/ui/checkbox.tsx'
@@ -53,6 +50,7 @@ import {
 import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from './components/ui/popover.tsx'
+import { ConfirmDialog } from './confirm-dialog.tsx'
 import { EventDetailPane } from './event-detail.tsx'
 import { buildStarterCurl, formatIsoTime, formatRelativeTime, ingestEndpointUrl } from './format.ts'
 import {
@@ -224,7 +222,7 @@ function Facility({ bin, token }: { bin: string; token: string }) {
   const tickingNow = useTickingNow()
 
   const [chaosOpen, setChaosOpen] = useState(false)
-  const [confirmingClear, setConfirmingClear] = useState(false)
+  const [confirming, setConfirming] = useState<'clear' | 'delete' | null>(null)
   const [chaosDraft, setChaosDraft] = useState<ChaosDraft>({})
   const [webhookIdInput, setWebhookIdInput] = useState<string | null>(null)
 
@@ -252,6 +250,24 @@ function Facility({ bin, token }: { bin: string; token: string }) {
       await setSearch({ event: undefined })
       queryClient.removeQueries({ queryKey: [...facilityKey(bin), 'event'] })
       await queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
+    },
+  })
+
+  const remove = useMutation({
+    mutationFn: () => deleteBin(bin, token),
+    onSuccess: async () => {
+      // First, or this page would load the bin that no longer exists.
+      await setSearch({ bin: undefined, event: undefined })
+      queryClient.removeQueries({ queryKey: facilityKey(bin) })
+      queryClient.removeQueries({ queryKey: ['latest-seq', bin] })
+    },
+  })
+
+  const sendTest = useMutation({
+    mutationFn: () => sendTestWebhook(bin, token),
+    onSuccess: async (sent) => {
+      await queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
+      await setSearch({ event: sent.event_id })
     },
   })
 
@@ -369,6 +385,8 @@ function Facility({ bin, token }: { bin: string; token: string }) {
     config.error ??
     facilities.error ??
     clear.error ??
+    remove.error ??
+    sendTest.error ??
     applyChaos.error
   const nowMs = Math.max(tickingNow, events.dataUpdatedAt, latest.dataUpdatedAt)
   const hasFilters = Boolean(verdict || webhook_id)
@@ -500,12 +518,20 @@ function Facility({ bin, token }: { bin: string; token: string }) {
         >
           <IconDotsVertical />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-40">
+        <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuItem disabled={sendTest.isPending} onClick={() => sendTest.mutate()}>
+            Send Test Webhook
+          </DropdownMenuItem>
           <DropdownMenuItem onClick={disconnect}>Disconnect</DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem variant="destructive" onClick={() => setConfirmingClear(true)}>
+          <DropdownMenuItem variant="destructive" onClick={() => setConfirming('clear')}>
             Clear Events
           </DropdownMenuItem>
+          {bin !== 'default' && (
+            <DropdownMenuItem variant="destructive" onClick={() => setConfirming('delete')}>
+              Delete Bin
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </>
@@ -515,30 +541,22 @@ function Facility({ bin, token }: { bin: string; token: string }) {
     <>
       <AppHeader right={headerControls} />
 
-      {/* Mounted outside the menu so closing the menu never unmounts the dialog. */}
-      <AlertDialog open={confirmingClear} onOpenChange={setConfirmingClear}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{`Delete all stored events in bin "${bin}"?`}</AlertDialogTitle>
-            <AlertDialogDescription>
-              This permanently deletes every event in this bin, including events hidden by active
-              filters. This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              onClick={() => {
-                setConfirmingClear(false)
-                clear.mutate()
-              }}
-            >
-              Delete events
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirming === 'clear'}
+        onOpenChange={(open) => setConfirming(open ? 'clear' : null)}
+        title={`Delete all stored events in bin "${bin}"?`}
+        description="This permanently deletes every event in this bin, including events hidden by active filters. This cannot be undone."
+        action="Delete events"
+        onConfirm={() => clear.mutate()}
+      />
+      <ConfirmDialog
+        open={confirming === 'delete'}
+        onOpenChange={(open) => setConfirming(open ? 'delete' : null)}
+        title={`Delete bin "${bin}"?`}
+        description="This permanently deletes its events, settings, signing keys and its own ingest URL. This cannot be undone. If the Worker has a shared INGEST_TOKEN, a webhook with it creates the bin again."
+        action="Delete bin"
+        onConfirm={() => remove.mutate()}
+      />
 
       {/* Amber banner only when chaos is actively altering responses */}
       {chaosActive && cfg && (
@@ -686,7 +704,27 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                 list={events.data}
                 grouped={groupByRetry}
                 nowMs={nowMs}
-                starter={cfg && <Starter bin={bin} token={token} config={cfg} />}
+                starter={
+                  cfg && (
+                    <>
+                      <StarterUrl bin={bin} token={token} config={cfg} />
+                      {cfg.configured_keys.length > 0 ? (
+                        <Button
+                          size="sm"
+                          className="self-start"
+                          disabled={sendTest.isPending}
+                          onClick={() => sendTest.mutate()}
+                        >
+                          Send test webhook
+                        </Button>
+                      ) : (
+                        <EmptyDescription>
+                          To send a signed test webhook from here, add a signing key under Details.
+                        </EmptyDescription>
+                      )}
+                    </>
+                  )
+                }
               />
             )}
           </div>
@@ -768,8 +806,8 @@ function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
   )
 }
 
-/** What an empty bin shows. */
-function Starter(props: { bin: string; token: string; config: FacilityConfigResponse }) {
+/** The ingest URL in an empty bin. */
+function StarterUrl(props: { bin: string; token: string; config: FacilityConfigResponse }) {
   const { bin, token, config } = props
   if (config.ingest_token === null) {
     return (

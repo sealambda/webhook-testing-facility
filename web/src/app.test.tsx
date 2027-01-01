@@ -70,6 +70,7 @@ const config: FacilityConfigResponse = {
   created_at: 0,
   updated_at: 0,
   ingest_token: 'ingest-canary',
+  old_ingest_token_expires_at: null,
   configured_keys: [],
 }
 
@@ -106,12 +107,27 @@ function stubApi(
     if (!authorized) return Response.json({ message: 'Unauthorized.' }, { status: 401 })
     if (url.pathname === '/api/facilities') return Response.json({ bins: ['default', 'alpha'] })
     if (url.pathname.endsWith('/config')) {
-      if (init.method === 'PATCH') changes = { ...changes, ...JSON.parse(String(init.body)) }
+      if (init.method === 'PATCH') {
+        const body = JSON.parse(String(init.body))
+        writes.push([url.pathname, body])
+        changes = { ...changes, ...body }
+      }
       return Response.json({ ...config, ...changes })
+    }
+    if (init.method === 'DELETE' && !url.pathname.endsWith('/events')) {
+      writes.push([path, 'DELETE'])
+      return Response.json({ bin_id: 'alpha', deleted: true })
     }
     if (init.method === 'PUT') {
       const body = init.body ? JSON.parse(String(init.body)) : undefined
-      writes.push([url.pathname, body])
+      writes.push([path, body])
+      if (url.pathname.endsWith('/test-webhook')) {
+        return Response.json({ event_id: 'evt_a', verdict: 'VALID' })
+      }
+      if (url.pathname.endsWith('/verification')) {
+        const first = url.searchParams.get('after_seq') === '0'
+        return Response.json({ checked: 50, changed: 2, next_after_seq: first ? 50 : null })
+      }
       const created = url.pathname.split('/api/facilities/')[1]
       if (created) return Response.json({ ...config, bin_id: created })
       if (url.pathname.endsWith('/ingest-token')) changes.ingest_token = 'replaced-canary'
@@ -183,6 +199,12 @@ const input = (label: string) => screen.getByLabelText<HTMLInputElement>(label)
 const chooseAction = async (name: string) => {
   fireEvent.click(await screen.findByRole('button', { name: 'Facility actions' }))
   fireEvent.click(await screen.findByRole('menuitem', { name }))
+}
+
+const confirm = async (name: string) => {
+  const dialog = await screen.findByRole('alertdialog')
+  fireEvent.click(within(dialog).getByRole('button', { name }))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
 }
 
 beforeEach(() => {
@@ -381,11 +403,96 @@ describe('Live Inspector', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
     await screen.findByText(`${window.location.origin}/in/ingest-canary`)
     fireEvent.click(screen.getByRole('button', { name: 'Replace URL' }))
-    const dialog = await screen.findByRole('alertdialog')
     expect(writes).toEqual([])
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Replace URL' }))
-    await waitFor(() => expect(writes).toEqual([['/api/ingest-token', undefined]]))
+    await confirm('Replace URL')
+    await waitFor(() => expect(writes).toEqual([['/api/ingest-token?keep_old=true', undefined]]))
     await screen.findByText(`${window.location.origin}/in/replaced-canary`)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Replace URL' }))
+    fireEvent.click(await screen.findByRole('checkbox', { name: /^Keep the old URL/ }))
+    expect(screen.queryByText(/^The URL from before the last replacement/)).toBeNull()
+    await confirm('Replace URL')
+    await waitFor(() => expect(writes[1]).toEqual(['/api/ingest-token?keep_old=false', undefined]))
+  })
+
+  it('warns that a second replacement ends the overlap of the first', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi({ config: { old_ingest_token_expires_at: 1_800_000_000_000 } })
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    await screen.findByText(/^The old URL also works until/)
+    fireEvent.click(screen.getByRole('button', { name: 'Replace URL' }))
+    await screen.findByText(/^The URL from before the last replacement/)
+  })
+
+  it('sends a test webhook from an empty bin and from the menu, and opens it', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi({
+      events: [],
+      config: { configured_keys: [{ id: 'a', status: 'active' }] },
+    })
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Send test webhook' }))
+    await waitFor(() => expect(window.location.search).toBe('?event=evt_a'))
+    await chooseAction('Send Test Webhook')
+    await waitFor(() => expect(writes).toHaveLength(2))
+    expect(writes[1]).toEqual(['/api/test-webhook', undefined])
+  })
+
+  it('verifies every batch of stored events again', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { requests, writes } = stubApi()
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Verify stored events again' }))
+    const before = requests.length
+    await confirm('Verify again')
+    await screen.findByText('Events verified: 100. Verdicts changed: 4.')
+    expect(writes.map(([path]) => path)).toEqual([
+      '/api/events/verification?after_seq=0',
+      '/api/events/verification?after_seq=50',
+    ])
+    await waitFor(() => expect(requests.slice(before)).toContain('/api/events?limit=100'))
+  })
+
+  it('asks before a lower limit deletes events, and not before a higher one', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi()
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    const save = await screen.findByRole<HTMLButtonElement>('button', { name: 'Save limits' })
+    expect(save.disabled).toBe(true)
+    fireEvent.change(input('Max events'), { target: { value: '2000' } })
+    fireEvent.click(save)
+    await waitFor(() =>
+      expect(writes).toEqual([['/api/config', { max_events: 2000, retention_days: 14 }]]),
+    )
+    await waitFor(() => expect(save.disabled).toBe(true))
+
+    fireEvent.change(input('Retention (days)'), { target: { value: '7' } })
+    fireEvent.click(save)
+    await screen.findByRole('alertdialog')
+    expect(writes).toHaveLength(1)
+    await confirm('Save limits')
+    await waitFor(() =>
+      expect(writes[1]).toEqual(['/api/config', { max_events: 2000, retention_days: 7 }]),
+    )
+  })
+
+  it('deletes a bin and goes to the default one, which has no such action', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi()
+    openApp('/?bin=alpha&event=evt_a')
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    await chooseAction('Delete Bin')
+    expect(writes).toEqual([])
+    await confirm('Delete bin')
+    await waitFor(() => expect(window.location.search).toBe(''))
+    expect(writes).toEqual([['/api/facilities/alpha', 'DELETE']])
+    await waitFor(() => expect(input('Bin').value).toBe('default'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Facility actions' }))
+    await screen.findByRole('menuitem', { name: 'Clear Events' })
+    expect(screen.queryByRole('menuitem', { name: 'Delete Bin' })).toBeNull()
   })
 
   it('offers to create the ingest URL of an empty bin, then shows it in the test command', async () => {

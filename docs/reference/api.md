@@ -6,20 +6,23 @@ The routes of the Worker. The response types are in
 
 ## Routes
 
-| Method   | Path                     | Authentication | Description                                           |
-| -------- | ------------------------ | -------------- | ----------------------------------------------------- |
-| `POST`   | `/in/:ingestToken`       | Token in path  | [Receive a webhook](#receive-a-webhook)               |
-| `GET`    | `/api/events`            | `READ_TOKEN`   | [List events](#list-events)                           |
-| `GET`    | `/api/events/:eventId`   | `READ_TOKEN`   | [Read an event](#read-an-event)                       |
-| `DELETE` | `/api/events`            | `READ_TOKEN`   | Delete every event of the facility                    |
-| `GET`    | `/api/config`            | `READ_TOKEN`   | [Read the settings](#change-the-settings)             |
-| `PATCH`  | `/api/config`            | `READ_TOKEN`   | [Change the settings](#change-the-settings)           |
-| `PUT`    | `/api/keys`              | `READ_TOKEN`   | [Replace the signing keys](#replace-the-signing-keys) |
-| `PUT`    | `/api/ingest-token`      | `READ_TOKEN`   | [Replace the ingest token](#replace-the-ingest-token) |
-| `GET`    | `/api/facilities`        | Any read token | [List the facilities](#list-the-facilities)           |
-| `PUT`    | `/api/facilities/:binId` | `READ_TOKEN`   | [Create a facility](#create-a-facility)               |
-| `GET`    | `/api/auth/status`       | None           | Say whether the request is authorized                 |
-| `GET`    | `/health`                | None           | Say that the Worker runs                              |
+| Method   | Path                       | Authentication | Description                                               |
+| -------- | -------------------------- | -------------- | --------------------------------------------------------- |
+| `POST`   | `/in/:ingestToken`         | Token in path  | [Receive a webhook](#receive-a-webhook)                   |
+| `GET`    | `/api/events`              | `READ_TOKEN`   | [List events](#list-events)                               |
+| `GET`    | `/api/events/:eventId`     | `READ_TOKEN`   | [Read an event](#read-an-event)                           |
+| `DELETE` | `/api/events`              | `READ_TOKEN`   | Delete every event of the facility                        |
+| `GET`    | `/api/config`              | `READ_TOKEN`   | [Read the settings](#change-the-settings)                 |
+| `PATCH`  | `/api/config`              | `READ_TOKEN`   | [Change the settings](#change-the-settings)               |
+| `PUT`    | `/api/keys`                | `READ_TOKEN`   | [Replace the signing keys](#replace-the-signing-keys)     |
+| `PUT`    | `/api/ingest-token`        | `READ_TOKEN`   | [Replace the ingest token](#replace-the-ingest-token)     |
+| `GET`    | `/api/facilities`          | Any read token | [List the facilities](#list-the-facilities)               |
+| `PUT`    | `/api/test-webhook`        | `READ_TOKEN`   | [Store a test webhook](#store-a-test-webhook)             |
+| `PUT`    | `/api/events/verification` | `READ_TOKEN`   | [Verify stored events again](#verify-stored-events-again) |
+| `PUT`    | `/api/facilities/:binId`   | `READ_TOKEN`   | [Create a facility](#create-a-facility)                   |
+| `DELETE` | `/api/facilities/:binId`   | `READ_TOKEN`   | [Delete a facility](#delete-a-facility)                   |
+| `GET`    | `/api/auth/status`         | None           | Say whether the request is authorized                     |
+| `GET`    | `/health`                  | None           | Say that the Worker runs                                  |
 
 Except for `/api/facilities`, these paths use the facility `default`. For
 [another facility](configuration.md#facilities), use `/in/:binId/:ingestToken`
@@ -81,6 +84,29 @@ verdict best, and `retry`, its place among the attempts with the same
 - `retry_chain`, every attempt with the same `webhook-id`, or `null` without
   one.
 
+## Verify stored events again
+
+`PUT /api/events/verification` verifies stored events with the current keys, as
+of the arrival of each event, and replaces their verdicts. `response_status`
+stays, because it is what the sender got.
+
+One request verifies up to 50 events, the oldest first:
+
+```json
+{ "checked": 50, "changed": 3, "next_after_seq": 50 }
+```
+
+`changed` counts the events that got another verdict. Repeat the request with
+`?after_seq=<next_after_seq>` until `next_after_seq` is `null`.
+
+## Store a test webhook
+
+`PUT /api/test-webhook` signs a webhook with fixed content and the first active
+key, stores it, and returns its `event_id` and `verdict`. The answer does not
+depend on `chaos_status` or `response_delay_ms`, but the event shows the status
+that a sender would get. The request has no body, and the Worker sends nothing
+over the network.
+
 ## List the facilities
 
 `GET /api/facilities` returns the bin IDs that the token can read, for example
@@ -94,6 +120,12 @@ received a webhook.
 returns its [settings](#change-the-settings). If the facility exists, nothing
 changes.
 
+## Delete a facility
+
+`DELETE /api/facilities/:binId` deletes the events, the settings, the ingest
+token and the signing keys of a facility. `default` and the facilities of
+`FACILITIES_JSON` answer 409.
+
 ## Change the settings
 
 `PATCH /api/config` takes a JSON object with one or more of the
@@ -101,8 +133,9 @@ changes.
 Unknown names are ignored.
 
 The answer, like that of `GET /api/config`, also has `ingest_token`, which is
-`null` if the facility has none, and `configured_keys`, the ID and the status of
-each signing key. No answer contains a signing secret.
+`null` if the facility has none, `old_ingest_token_expires_at`, which is `null`
+unless a replaced token still works, and `configured_keys`, the ID and the
+status of each signing key. No answer contains a signing secret or an old token.
 
 ```bash
 curl -sS -X PATCH "$WTF_URL/api/config" \
@@ -125,7 +158,9 @@ curl -sS -X PUT "$WTF_URL/api/keys" \
 ## Replace the ingest token
 
 `PUT /api/ingest-token` generates a new ingest token and returns the settings.
-The old token stops working at once. The request has no body.
+The old token stops working at once, and so does one from an earlier
+replacement. With `?keep_old=true`, the token that you replace works for 24 more
+hours. The request has no body.
 
 ## Errors
 
@@ -141,5 +176,7 @@ An error has the form `{"error":"<CODE>","message":"<text>"}`.
 | 404    | `EVENT_NOT_FOUND`             | The event does not exist, or the facility deleted it.       |
 | 404    | `NOT_FOUND`                   | The path does not exist.                                    |
 | 405    | `METHOD_NOT_ALLOWED`          | The `Allow` header names the right methods.                 |
+| 409    | `BIN_NOT_DELETABLE`           | The configuration of the Worker names this facility.        |
+| 409    | `NO_SIGNING_KEY`              | No key of the facility can sign a test webhook.             |
 | 413    | `PAYLOAD_TOO_LARGE`           | The body is larger than `MAX_BODY_BYTES`.                   |
 | 503    | `INGEST_TOKEN_NOT_CONFIGURED` | The facility has no ingest token.                           |

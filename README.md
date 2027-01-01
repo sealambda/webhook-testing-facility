@@ -104,15 +104,18 @@ Open the address that the deployment printed, and enter the `READ_TOKEN`.
    your sender.
 2. Under **Details**, select **Edit keys**. Add the signing secret of your
    sender, or generate one and give it to your sender.
+3. Select **Send test webhook**. WTF signs a webhook with your active key and
+   stores it, so you see what a valid one looks like.
 
 To rotate a key, set the old one to `retiring` and add the new one as `active`.
-Under **Details** you can also replace the ingest URL, and create a bin with its
-own URL and keys for each sender.
+Under **Details** you can also replace the ingest URL, verify the stored events
+again after a change of keys, change how many events a bin keeps, and create a
+bin with its own URL and keys for each sender.
 
-### 4. Send a test webhook
+### 4. Send a webhook from outside
 
-Copy the ingest URL from **Details**. `SECRET` is a signing secret that you
-added there.
+This command does what a sender does, so it also tests the ingest URL. Copy the
+ingest URL from **Details**. `SECRET` is a signing secret that you added there.
 
 ```bash
 INGEST_URL="https://<your-worker>.workers.dev/in/<token>"
