@@ -11,7 +11,7 @@ import type {
   TestWebhookResponse,
 } from '../src/api.ts'
 import { validateKeys } from '../src/facility-do.ts'
-import { encodeBase64 } from '../src/verify/base64.ts'
+import { encodeBase64, encodeUtf8 } from '../src/verify/base64.ts'
 import {
   TEST_BYTES_ACTIVE,
   TEST_BYTES_RETIRING,
@@ -182,6 +182,27 @@ describe('verifying stored events again', () => {
   })
 })
 
+describe('bins that the configuration names', () => {
+  it('saves credentials without using a place in the list of bins', async () => {
+    const registry = env.FACILITY_DO.getByName(':registry')
+    await config(
+      'PUT',
+      `${TEST_ISOLATED_BIN}/keys`,
+      [{ id: 'key-1', status: 'active' }],
+      TEST_ISOLATED_READ_TOKEN,
+    )
+    expect((await ingest(TEST_ISOLATED_BIN, TEST_ISOLATED_INGEST_TOKEN)).verdict).toBe('VALID')
+    await config('PUT', 'default/keys', [{ id: 'primary', status: 'active' }])
+    await config('PUT', 'saved-and-listed/keys', [])
+
+    await expect.poll(() => registry.listBins()).toContain('saved-and-listed')
+    const listed = await registry.listBins()
+    expect(listed).not.toContain('default')
+    expect(listed).not.toContain(TEST_ISOLATED_BIN)
+    expect((await registry.getBin(TEST_ISOLATED_BIN)).credentials.keys).toHaveLength(1)
+  })
+})
+
 describe('deleting a bin', () => {
   it('forgets the events, settings, token and keys, and the bin can come back', async () => {
     const { ingest_token } = await config('PUT', 'deleted')
@@ -249,8 +270,8 @@ describe('signing keys', () => {
       { id: 'new', status: 'active', secret: NEW_SECRET },
     ])
     expect(configured_keys).toEqual([
-      { id: 'primary', status: 'retiring' },
-      { id: 'new', status: 'active' },
+      { id: 'primary', status: 'retiring', scheme: 'v1' },
+      { id: 'new', status: 'active', scheme: 'v1' },
     ])
     const send = (key: Uint8Array<ArrayBuffer>) => ingest('keys', TEST_INGEST_TOKEN, key)
     expect((await send(NEW_BYTES)).verdict).toBe('VALID')
@@ -276,6 +297,48 @@ describe('signing keys', () => {
     expect(() => validateKeys(update, [shared, { ...shared, secret: 'whsec_AAAA' }])).toThrow()
   })
 
+  it('verifies v1a with a public key, which can sign no test webhook', async () => {
+    const { privateKey, publicKey } = (await crypto.subtle.generateKey('Ed25519', true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair
+    const raw = new Uint8Array((await crypto.subtle.exportKey('raw', publicKey)) as ArrayBuffer)
+    const secret = `whpk_${encodeBase64(raw)}`
+    const saved = await put('asymmetric', [{ id: 'public', status: 'active', secret }])
+    expect(saved.configured_keys).toEqual([{ id: 'public', status: 'active', scheme: 'v1a' }])
+    expect(JSON.stringify(saved)).not.toContain('whpk_')
+
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const content = encodeUtf8(`msg_1.${timestamp}.{}`).slice()
+    const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, content))
+    const send = async (bytes: Uint8Array) => {
+      const res = await exports.default.fetch(
+        new Request(`https://wtf.test/in/asymmetric/${TEST_INGEST_TOKEN}`, {
+          method: 'POST',
+          headers: {
+            'webhook-id': 'msg_1',
+            'webhook-timestamp': timestamp,
+            'webhook-signature': `v1a,${encodeBase64(bytes)}`,
+          },
+          body: '{}',
+        }),
+      )
+      return ((await res.json()) as { verdict: string }).verdict
+    }
+    expect(await send(signature)).toBe('VALID')
+    expect(await send(new Uint8Array(64))).toBe('INVALID')
+    // A wrong length must not become an exception of the runtime.
+    expect(await send(signature.slice(0, 32))).toBe('INVALID')
+
+    const test = await api('PUT', 'asymmetric/test-webhook')
+    expect(test.status).toBe(409)
+    expect(await test.json()).toMatchObject({
+      error: 'NO_SIGNING_KEY',
+      message: expect.stringContaining('only public'),
+    })
+  })
+
+  const shortPublic = `whpk_${encodeBase64(NEW_BYTES.slice(0, 16))}`
   const key = { id: 'a', status: 'active', secret: NEW_SECRET }
   it.each([
     ['an object', {}],
@@ -287,6 +350,8 @@ describe('signing keys', () => {
     ['a secret without its prefix', [{ ...key, secret: 'c2VjcmV0' }]],
     ['a secret that is not Base64', [{ ...key, secret: 'whsec_not-base64' }]],
     ['an empty secret', [{ ...key, secret: 'whsec_' }]],
+    ['a public key of the wrong length', [{ ...key, secret: shortPublic }]],
+    ['a private key', [{ ...key, secret: NEW_SECRET.replace('whsec_', 'whsk_') }]],
     ['too many keys', Array.from({ length: 11 }, (_, i) => ({ ...key, id: `k${i}` }))],
   ])('refuses %s, and repeats no secret', async (_name, body) => {
     const res = await api('PUT', 'refused/keys', body)
@@ -295,6 +360,8 @@ describe('signing keys', () => {
     expect(text).toContain('INVALID_CONFIG')
     expect(text).not.toContain(NEW_SECRET)
     expect(text).not.toContain('not-base64')
+    expect(text).not.toContain(shortPublic.slice(5))
+    expect(text).not.toContain(NEW_SECRET.slice(6))
   })
 })
 

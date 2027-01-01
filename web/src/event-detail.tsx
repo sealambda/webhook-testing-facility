@@ -14,10 +14,12 @@ import {
   formatHeadersText,
   formatIsoTime,
   formatJsonPretty,
+  inspectBodyBytes,
   isExactText,
 } from './format.ts'
 import { eventDetailQuery } from './queries.ts'
 import {
+  BodyCues,
   CodeBlock,
   CopyButton,
   DataTable,
@@ -94,6 +96,10 @@ export function EventDetailPane(props: {
   const hasRetries = Boolean(data?.retry_chain && data.retry_chain.total_attempts > 1)
   const effectiveTab: DetailTab = tab === 'retries' && !hasRetries ? 'payload' : tab
   const exactText = data ? isExactText(data.raw_body_utf8, data.raw_body_b64) : false
+
+  const bodyCues = data
+    ? inspectBodyBytes(data.raw_body_b64, data.raw_body_utf8, data.is_valid_utf8)
+    : []
 
   const openInPlayground = (detail: EventDetail) => {
     patchState((state) => ({
@@ -260,7 +266,12 @@ export function EventDetailPane(props: {
               </TabsList>
 
               <TabsContent value="payload" className="pt-3">
-                <PayloadView detail={data} format={payloadFormat} onFormat={setPayloadFormat} />
+                <PayloadView
+                  detail={data}
+                  bodyCues={bodyCues}
+                  format={payloadFormat}
+                  onFormat={setPayloadFormat}
+                />
               </TabsContent>
 
               <TabsContent value="headers" className="pt-3">
@@ -271,6 +282,7 @@ export function EventDetailPane(props: {
                 <VerificationReport
                   result={data.verification}
                   body={exactText ? data.raw_body_utf8 : null}
+                  bodyCues={bodyCues}
                   liveNowMs={nowMs}
                 />
               </TabsContent>
@@ -301,10 +313,11 @@ function curlCommand(bin: string, detail: EventDetail): string {
 
 function PayloadView(props: {
   detail: EventDetail
+  bodyCues: readonly string[]
   format: PayloadFormat
   onFormat: (format: PayloadFormat) => void
 }) {
-  const { detail, format, onFormat } = props
+  const { detail, bodyCues, format, onFormat } = props
   const json = formatJsonPretty(detail.raw_body_utf8)
   const content =
     format === 'base64'
@@ -342,6 +355,7 @@ function PayloadView(props: {
       </div>
       <TabsContent value={format} className="flex flex-col gap-2">
         {note && <p className="text-muted-foreground">{note}</p>}
+        <BodyCues cues={bodyCues} />
         <CodeBlock>{content}</CodeBlock>
       </TabsContent>
     </Tabs>

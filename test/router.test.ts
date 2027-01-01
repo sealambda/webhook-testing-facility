@@ -154,13 +154,20 @@ describe('routing errors', () => {
 
   it.each([
     ['GET', '/api/events?limit=ten', undefined, 'INVALID_QUERY'],
+    ['GET', '/api/events?limit=0', undefined, 'INVALID_QUERY'],
+    ['GET', '/api/events?limit=9007199254740992', undefined, 'INVALID_QUERY'],
     ['GET', '/api/events?since_seq=-1', undefined, 'INVALID_QUERY'],
+    ['GET', '/api/events?since_seq=9007199254740992', undefined, 'INVALID_QUERY'],
+    ['GET', '/api/events?before_seq=0', undefined, 'INVALID_QUERY'],
+    ['GET', '/api/events?before_seq=1.5', undefined, 'INVALID_QUERY'],
+    ['GET', '/api/events?since_seq=0&before_seq=5', undefined, 'INVALID_QUERY'],
     ['GET', '/api/events?sig_status=MAYBE', undefined, 'INVALID_QUERY'],
     ['PATCH', '/api/config', '{', 'INVALID_JSON'],
     ['PATCH', '/api/config', '{"max_events":0}', 'INVALID_CONFIG'],
     ['PUT', '/api/keys', '{', 'INVALID_JSON'],
     ['PUT', '/api/ingest-token?keep_old=yes', undefined, 'INVALID_QUERY'],
     ['PUT', '/api/events/verification?after_seq=x', undefined, 'INVALID_QUERY'],
+    ['PUT', '/api/events/verification?after_seq=9007199254740992', undefined, 'INVALID_QUERY'],
     ['PUT', '/api/facilities/bad!bin', undefined, 'INVALID_BIN_ID'],
     ['GET', '/api/facilities/bad!bin/auth/status', undefined, 'INVALID_BIN_ID'],
   ])('%s %s with body %s is a 400', async (method, path, body, error) => {
@@ -185,4 +192,22 @@ it('lists a full page of events that all have different webhook ids', async () =
   const list = (await res.json()) as ListEventsResponse
   expect(list.events).toHaveLength(count)
   expect(list.retry_chains).toHaveLength(count)
+  expect(list.has_more).toBe(false)
+
+  // Backward in pages of 50, until nothing is left.
+  const page = async (query: string) => {
+    const pageRes = await send('GET', `/api/facilities/page-bin/events?${query}`, TEST_READ_TOKEN)
+    expect(pageRes.status).toBe(200)
+    const { events, has_more } = (await pageRes.json()) as ListEventsResponse
+    return { seqs: events.map((ev) => ev.seq), has_more }
+  }
+  const first = await page('limit=50&since_seq=')
+  expect([first.seqs.at(0), first.seqs.at(-1), first.has_more]).toEqual([101, 52, true])
+  const second = await page('limit=50&before_seq=52')
+  expect([second.seqs.at(0), second.seqs.at(-1), second.has_more]).toEqual([51, 2, true])
+  expect(await page('limit=50&before_seq=2')).toEqual({ seqs: [1], has_more: false })
+  // A full last page has no next one.
+  expect((await page('limit=1&before_seq=2')).has_more).toBe(false)
+  expect(await page('before_seq=1')).toEqual({ seqs: [], has_more: false })
+  expect(await page('limit=2&since_seq=0')).toEqual({ seqs: [1, 2], has_more: true })
 })

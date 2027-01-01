@@ -9,6 +9,7 @@ import type {
   FacilityConfigResponse,
   TestWebhookResponse,
 } from './api.ts'
+import { verifyCfAccessJwt } from './cf-access.ts'
 import {
   DEFAULT_BIN_ID,
   type FacilityCredentials,
@@ -16,6 +17,7 @@ import {
   isValidBinId,
   listConfiguredBins,
   resolveFacilityCredentials,
+  type SavedCredentials,
 } from './config.ts'
 import { generateEventId, generateIngestToken, timingSafeEqualString } from './crypto-utils.ts'
 import {
@@ -27,6 +29,7 @@ import {
 import { buildTestWebhook } from './test-webhook.ts'
 import { concatBytes } from './verify/base64.ts'
 import { verifyWebhook } from './verify/engine.ts'
+import { decodeKeyMaterial } from './verify/keys.ts'
 import type { Verdict } from './verify/types.ts'
 
 export { FacilityDO }
@@ -37,6 +40,8 @@ type AppEnv = {
     creds: FacilityCredentials
     /** Whether the registry lists the bin. Set by `loadSavedCredentials`. */
     registered: boolean
+    /** Set by `hasCfAccess`. */
+    cfAccessResult: Promise<boolean> | undefined
   }
 }
 
@@ -75,6 +80,13 @@ function errorResponse(
   return jsonResponse({ error, message }, status, headers)
 }
 
+/** Undefined if the parameter is absent or empty, and null if it is not valid. */
+function parseSafeIntQuery(raw: string | undefined, min: number): number | null | undefined {
+  if (!raw) return undefined
+  const value = /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN
+  return Number.isSafeInteger(value) && value >= min ? value : null
+}
+
 function getFacilityStub(c: Context<AppEnv>): DurableObjectStub<FacilityDO> {
   return c.env.FACILITY_DO.getByName(c.var.creds.binId)
 }
@@ -104,9 +116,24 @@ function withCredentials(
     ...config,
     ingest_token: creds.ingestToken || null,
     old_ingest_token_expires_at: creds.oldIngestToken?.expiresAt ?? null,
-    // Only the id and the status of a key, never its `whsec_` secret.
-    configured_keys: creds.keys.map(({ id, status }) => ({ id, status })),
+    // Never the secret itself.
+    configured_keys: creds.keys.map(({ id, status, secret }) => {
+      const scheme = decodeKeyMaterial(secret)?.scheme
+      return { id, status, ...(scheme && { scheme }) }
+    }),
   }
+}
+
+/** Checks the JWT of Cloudflare Access once per request, because `/api/facilities` asks per bin. */
+function hasCfAccess(c: Context<AppEnv>): Promise<boolean> {
+  let result = c.get('cfAccessResult')
+  if (!result) {
+    const { cfAccess } = getEnvDefaults(c.env)
+    const jwt = c.req.header('Cf-Access-Jwt-Assertion')
+    result = cfAccess && jwt ? verifyCfAccessJwt(jwt, cfAccess) : Promise.resolve(false)
+    c.set('cfAccessResult', result)
+  }
+  return result
 }
 
 async function readAuthMethod(
@@ -117,13 +144,7 @@ async function readAuthMethod(
   if (bearer !== undefined && (await timingSafeEqualString(bearer, readToken))) {
     return 'bearer'
   }
-  if (
-    getEnvDefaults(c.env).allowCfAccessAuth &&
-    c.req.header('Cf-Access-Authenticated-User-Email')
-  ) {
-    return 'cf_access'
-  }
-  return 'none'
+  return (await hasCfAccess(c)) ? 'cf_access' : 'none'
 }
 
 /** Resolves the facility of the path: `:binId`, or the default one for a path without it. */
@@ -199,7 +220,7 @@ async function receive(c: Context<AppEnv>, headers: [string, string][], rawBody:
     verification,
   })
   // After the event is stored, and not awaited: the list of bins must never fail or slow a webhook.
-  if (!c.var.registered && binId !== DEFAULT_BIN_ID) {
+  if (!c.var.registered && !isFixedBin(c.env, binId)) {
     c.executionCtx.waitUntil(getRegistryStub(c.env).registerBin(binId))
   }
   return { stored, verification }
@@ -274,14 +295,21 @@ facilityApi.get('/auth/status', resolveFacility, async (c) => {
 
 facilityApi.get('/events', resolveFacility, requireReadToken, async (c) => {
   // An empty parameter counts as absent.
-  const sinceSeq = c.req.query('since_seq') || undefined
-  const limit = c.req.query('limit') || undefined
+  const sinceSeq = parseSafeIntQuery(c.req.query('since_seq'), 0)
+  const beforeSeq = parseSafeIntQuery(c.req.query('before_seq'), 1)
+  const limit = parseSafeIntQuery(c.req.query('limit'), 1)
   const sigStatus = c.req.query('sig_status') || undefined
-  if (sinceSeq !== undefined && !/^[0-9]+$/.test(sinceSeq)) {
+  if (sinceSeq === null) {
     return errorResponse(400, 'INVALID_QUERY', 'since_seq must be a non-negative integer.')
   }
-  if (limit !== undefined && !/^[0-9]+$/.test(limit)) {
+  if (beforeSeq === null) {
+    return errorResponse(400, 'INVALID_QUERY', 'before_seq must be a positive integer.')
+  }
+  if (limit === null) {
     return errorResponse(400, 'INVALID_QUERY', 'limit must be a positive integer.')
+  }
+  if (sinceSeq !== undefined && beforeSeq !== undefined) {
+    return errorResponse(400, 'INVALID_QUERY', 'Use either since_seq or before_seq, not both.')
   }
   if (sigStatus !== undefined && !VALID_VERDICTS.has(sigStatus)) {
     return errorResponse(
@@ -293,8 +321,9 @@ facilityApi.get('/events', resolveFacility, requireReadToken, async (c) => {
   return jsonResponse(
     await getFacilityStub(c).listEvents({
       binId: c.var.creds.binId,
-      sinceSeq: sinceSeq === undefined ? undefined : Number(sinceSeq),
-      limit: limit === undefined ? undefined : Number(limit),
+      sinceSeq,
+      beforeSeq,
+      limit,
       webhookId: c.req.query('webhook_id'),
       webhookIdContains: c.req.query('webhook_id_contains'),
       sigStatus: sigStatus as Verdict | undefined,
@@ -351,13 +380,19 @@ facilityApi.patch('/config', resolveFacility, requireReadToken, loadSavedCredent
   }),
 )
 
+/** A fixed bin is listed without the registry, and must not use up a place of its list. */
+function saveCredentials(c: Context<AppEnv>, patch: SavedCredentials): Promise<void> {
+  const { binId } = c.var.creds
+  return getRegistryStub(c.env).saveCredentials(binId, patch, !isFixedBin(c.env, binId))
+}
+
 // The writes below are PUT and never POST: behind Cloudflare Access, a browser sends a POST from
 // another site with the cookie of the user, and asks for permission only before a PUT.
 facilityApi.put('/keys', resolveFacility, requireReadToken, loadSavedCredentials, (c) =>
   changeWithJson(c, async (body) => {
     const { creds } = c.var
     const keys = validateKeys(body, creds.keys)
-    await getRegistryStub(c.env).saveCredentials(creds.binId, { keys })
+    await saveCredentials(c, { keys })
     c.set('creds', { ...creds, keys })
     return configResponse(c)
   }),
@@ -382,7 +417,7 @@ facilityApi.put(
           ? { token: creds.ingestToken, expiresAt: Date.now() + OLD_INGEST_TOKEN_MS }
           : null,
     }
-    await getRegistryStub(c.env).saveCredentials(creds.binId, change)
+    await saveCredentials(c, change)
     c.set('creds', { ...creds, ...change })
     return configResponse(c)
   },
@@ -395,12 +430,16 @@ facilityApi.put(
   requireReadToken,
   loadSavedCredentials,
   async (c) => {
-    const webhook = await buildTestWebhook(c.var.creds.keys, Date.now())
+    const { keys } = c.var.creds
+    const webhook = await buildTestWebhook(keys, Date.now())
     if (!webhook) {
+      const onlyPublic = keys.some(({ secret }) => decodeKeyMaterial(secret))
       return errorResponse(
         409,
         'NO_SIGNING_KEY',
-        'This facility has no usable signing key. Add one, then send the test webhook.',
+        onlyPublic
+          ? 'This facility has only public "whpk_" keys, which cannot sign. Add a "whsec_" key, then send the test webhook.'
+          : 'This facility has no usable signing key. Add one, then send the test webhook.',
       )
     }
     const { stored } = await receive(c, webhook.headers, webhook.rawBody)
@@ -417,11 +456,11 @@ facilityApi.put(
   requireReadToken,
   loadSavedCredentials,
   async (c) => {
-    const afterSeq = c.req.query('after_seq') || '0'
-    if (!/^[0-9]+$/.test(afterSeq)) {
+    const afterSeq = parseSafeIntQuery(c.req.query('after_seq'), 0)
+    if (afterSeq === null) {
       return errorResponse(400, 'INVALID_QUERY', 'after_seq must be a non-negative integer.')
     }
-    return jsonResponse(await getFacilityStub(c).reverifyEvents(Number(afterSeq), c.var.creds.keys))
+    return jsonResponse(await getFacilityStub(c).reverifyEvents(afterSeq ?? 0, c.var.creds.keys))
   },
 )
 

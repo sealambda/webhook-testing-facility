@@ -54,7 +54,14 @@ a facility in `FACILITIES_JSON`, set that whole secret again with a new
 
 ### Signing secrets
 
-A key is `whsec_` followed by standard Base64. Each key has a status:
+A key has one of two forms, both with standard Base64:
+
+- `whsec_` and a shared secret, for symmetric `v1` signatures (HMAC-SHA256).
+- `whpk_` and the public key of the sender, for asymmetric `v1a` signatures
+  (Ed25519). It holds the 32 raw bytes of the key, or the 44 bytes of its DER
+  SPKI form. A public key cannot sign a test webhook.
+
+Each key has a status:
 
 | Status     | Meaning                                                        |
 | ---------- | -------------------------------------------------------------- |
@@ -81,17 +88,34 @@ does not parse counts as no keys.
 Set a variable under `vars` in `wrangler.jsonc`. Every value is a string. A
 value that is not valid or is out of range is ignored, and the default applies.
 
-| Name                     | Default     | Range               | Description                                                                                                                                               |
-| ------------------------ | ----------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_BODY_BYTES`         | `"1048576"` | `1024` to `7340032` | The largest body in bytes. A larger one gets 413. The upper limit is 7 MiB, because a Durable Object row holds 8 MB.                                      |
-| `STRICT_REJECT`          | `"false"`   | `"true"`, `"false"` | The first value of `strict_reject` in a new facility.                                                                                                     |
-| `DEFAULT_MAX_EVENTS`     | `"1000"`    | `1` to `10000`      | The first value of `max_events` in a new facility.                                                                                                        |
-| `DEFAULT_RETENTION_DAYS` | `"14"`      | `1` to `90`         | The first value of `retention_days` in a new facility.                                                                                                    |
-| `ALLOW_CF_ACCESS_AUTH`   | `"false"`   | `"true"`, `"false"` | Accepts the user header of Cloudflare Access in place of the `READ_TOKEN`. Read the [warning](../../SECURITY.md#run-a-facility-safely) before you use it. |
+| Name                     | Default     | Range                         | Description                                                                                                               |
+| ------------------------ | ----------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `MAX_BODY_BYTES`         | `"1048576"` | `1024` to `7340032`           | The largest body in bytes. A larger one gets 413. The upper limit is 7 MiB, because a Durable Object row holds 8 MB.      |
+| `STRICT_REJECT`          | `"false"`   | `"true"`, `"false"`           | The first value of `strict_reject` in a new facility.                                                                     |
+| `DEFAULT_MAX_EVENTS`     | `"1000"`    | `1` to `10000`                | The first value of `max_events` in a new facility.                                                                        |
+| `DEFAULT_RETENTION_DAYS` | `"14"`      | `1` to `90`                   | The first value of `retention_days` in a new facility.                                                                    |
+| `ALLOW_CF_ACCESS_AUTH`   | `"false"`   | `"true"`, `"false"`           | Accepts a login of [Cloudflare Access](#cloudflare-access) in place of the `READ_TOKEN`. It needs the next two variables. |
+| `CF_ACCESS_TEAM_DOMAIN`  | None        | `<team>.cloudflareaccess.com` | The team domain of Cloudflare Access, with or without `https://`.                                                         |
+| `CF_ACCESS_AUD`          | None        | One or more tags              | The audience (AUD) tag of the Access application. Separate several with commas.                                           |
 
 `STRICT_REJECT`, `DEFAULT_MAX_EVENTS` and `DEFAULT_RETENTION_DAYS` apply once,
 when a facility is first used. After that, change the
 [facility settings](#facility-settings).
+
+### Cloudflare Access
+
+Cloudflare Access can protect the inspector and the API with the login of your
+organization, in place of the `READ_TOKEN`:
+
+1. Create an Access application for the hostname of the Worker. Leave out the
+   path `/in/`, or Access also blocks your senders.
+2. Set `ALLOW_CF_ACCESS_AUTH` to `"true"`, `CF_ACCESS_TEAM_DOMAIN` to your team
+   domain, and `CF_ACCESS_AUD` to the audience tag of the application.
+
+The Worker verifies the JWT that Access adds to each request. If a variable is
+missing or not valid, only the `READ_TOKEN` works. Whoever passes Access can
+read and change every facility, so read the
+[security advice](../../SECURITY.md#run-a-facility-safely) first.
 
 ## Facility settings
 

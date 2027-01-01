@@ -1,10 +1,16 @@
 import { concatBytes, decodeBase64Strict, encodeUtf8 } from './base64.ts'
-import { runFailureHints } from './hints.ts'
+import { type DecodedKey, runFailureHints } from './hints.ts'
+import {
+  decodeKeyMaterial,
+  describeKeyError,
+  importVerifyKey,
+  isKeyScheme,
+  verifyWithKey,
+} from './keys.ts'
 import type {
   Diagnostic,
   KeyDiagnostic,
   KeyStatus,
-  LocalKey,
   MatrixCell,
   ParsedSignatureToken,
   RotationState,
@@ -17,9 +23,8 @@ import type {
 const DEFAULT_TOLERANCE_SECONDS = 300
 const STRICT_INT_RE = /^[0-9]+$/
 const LEADING_ZERO_INT_RE = /^0[0-9]+$/
-const KNOWN_NON_SYMMETRIC_VERSIONS = new Set(['v1a', 'v2a'])
+const KNOWN_UNSUPPORTED_VERSIONS = new Set(['v2a'])
 const VERSION_TOKEN_RE = /^v[0-9]+[a-z]*$/
-const WHSEC_PREFIX = 'whsec_'
 /**
  * Between two `webhook-signature` headers that the Workers runtime joined into one value. It needs a
  * complete `<version>,<signature>` before it, so `v1, <signature>` stays one malformed token.
@@ -50,6 +55,8 @@ function classifyNonStrictTimestamp(raw: string): string {
   if (/^[+-][0-9]+$/.test(raw)) return 'signed_integer'
   if (/^[0-9]+\.[0-9]+$/.test(raw)) return 'float'
   if (/^\d{4}-\d{2}-\d{2}T/.test(raw)) return 'iso8601'
+  // The Workers runtime joins the values of a repeated header like this.
+  if (/^[0-9]+,\s+[0-9]+(?:,\s+[0-9]+)*$/.test(raw)) return 'comma_separated_duplicates'
   return 'non_numeric'
 }
 
@@ -71,7 +78,7 @@ function parseSignatureTokens(rawCombined: string): ParsedSignatureToken[] {
     }
     const version = raw.slice(0, commaIdx)
     const value = raw.slice(commaIdx + 1)
-    const supported = version === 'v1'
+    const supported = isKeyScheme(version)
     const validBase64 = supported ? decodeBase64Strict(value) !== null : false
     return { index, raw, version, value, supported, validBase64 }
   })
@@ -222,6 +229,7 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
   // 2. Strict integer timestamp parsing & dual-clock skew evaluation.
   let timestampSeconds: number | null = null
   const pendingHints: Diagnostic[] = []
+  let secondsFromMilliseconds: number | null = null
 
   if (webhookTimestamp !== null) {
     if (STRICT_INT_RE.test(webhookTimestamp)) {
@@ -238,6 +246,7 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
         })
       } else if (isMilliseconds) {
         const suspectedSeconds = Math.floor(parsed / 1000)
+        secondsFromMilliseconds = suspectedSeconds
         diagnostics.push({
           code: 'INVALID_TIMESTAMP_FORMAT',
           severity: 'ERROR',
@@ -313,115 +322,93 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
     })
   }
 
-  // 3. Signature tokenization (tolerating v1a / v2a / unknown versions alongside v1).
+  // 3. Signature tokenization (tolerating v2a / unknown versions alongside v1 and v1a).
   const tokens = combinedSignature !== null ? parseSignatureTokens(combinedSignature) : []
-  const v1Tokens = tokens.filter((t) => t.version === 'v1')
-  const hasValidV1Token = v1Tokens.some((t) => t.validBase64)
+  const supportedTokens = tokens.filter((t) => isKeyScheme(t.version))
+  const hasValidSupportedToken = supportedTokens.some((t) => t.validBase64)
 
   if (combinedSignature !== null) {
     for (const token of tokens) {
       if (token.version === '' || token.value === '') {
         diagnostics.push({
           code: 'MALFORMED_SIGNATURE_TOKEN',
-          severity: hasValidV1Token ? 'WARN' : 'ERROR',
+          severity: hasValidSupportedToken ? 'WARN' : 'ERROR',
           message: `Malformed signature token at index ${token.index} (expected "<version>,<signature>").`,
           details: { tokenIndex: token.index },
         })
-      } else if (token.version === 'v1') {
+      } else if (isKeyScheme(token.version)) {
         if (!token.validBase64) {
           diagnostics.push({
             code: 'INVALID_SIGNATURE_BASE64',
-            severity: hasValidV1Token ? 'WARN' : 'ERROR',
-            message: `Signature token v1 at index ${token.index} is not valid standard Base64.`,
+            severity: hasValidSupportedToken ? 'WARN' : 'ERROR',
+            message: `Signature token ${token.version} at index ${token.index} is not valid standard Base64.`,
             details: { tokenIndex: token.index },
           })
         }
       } else {
-        const isKnownAsymmetric = KNOWN_NON_SYMMETRIC_VERSIONS.has(token.version)
         const looksLikeVersion = VERSION_TOKEN_RE.test(token.version)
         diagnostics.push({
           code: looksLikeVersion ? 'UNKNOWN_SIGNATURE_VERSION' : 'MALFORMED_SIGNATURE_TOKEN',
-          severity: hasValidV1Token ? 'WARN' : 'WARN',
-          message: isKnownAsymmetric
-            ? `Non-symmetric signature scheme "${token.version}" at index ${token.index} was skipped (this verifier checks symmetric v1 HMAC-SHA256).`
+          severity: looksLikeVersion || hasValidSupportedToken ? 'WARN' : 'ERROR',
+          message: KNOWN_UNSUPPORTED_VERSIONS.has(token.version)
+            ? `Signature scheme "${token.version}" at index ${token.index} was skipped (this verifier checks v1 HMAC-SHA256 and v1a Ed25519).`
             : `Unsupported signature version "${token.version}" at index ${token.index} was skipped.`,
           details: { tokenIndex: token.index, version: token.version },
         })
       }
     }
 
-    if (v1Tokens.length === 0) {
+    if (supportedTokens.length === 0) {
       diagnostics.push({
         code: 'NO_V1_SIGNATURE_FOUND',
         severity: 'ERROR',
-        message: 'No symmetric "v1,<base64>" signature token was found in "webhook-signature".',
+        message:
+          'No "v1,<base64>" or "v1a,<base64>" signature token was found in "webhook-signature".',
       })
     }
   }
 
   // 4. Local key decoding (never include raw secrets in diagnostics or KeyDiagnostic!).
   const keyDiagnostics: KeyDiagnostic[] = []
-  const decodedKeys: { key: LocalKey; bytes: Uint8Array; cryptoKey: CryptoKey }[] = []
+  const decodedKeys: DecodedKey[] = []
 
   for (const key of input.keys) {
-    if (!key.secret.startsWith(WHSEC_PREFIX)) {
-      keyDiagnostics.push({
-        id: key.id,
-        status: key.status,
-        valid: false,
-        error: 'Key must start with "whsec_".',
-      })
+    const material = decodeKeyMaterial(key.secret)
+    // A runtime without Ed25519 throws here, and the other keys must still work.
+    const cryptoKey = material && (await importVerifyKey(material).catch(() => null))
+    if (!cryptoKey) {
+      const error = material
+        ? `This runtime cannot import a ${material.scheme} key.`
+        : describeKeyError(key.secret)
+      keyDiagnostics.push({ id: key.id, status: key.status, valid: false, error })
       diagnostics.push({
         code: 'INVALID_LOCAL_KEY_FORMAT',
         severity: 'WARN',
-        message: `Local key "${key.id}" does not start with "whsec_" and was skipped.`,
+        message: `Local key "${key.id}" was skipped. ${error}`,
         details: { keyId: key.id },
       })
       continue
     }
-
-    const rawSecret = key.secret.slice(WHSEC_PREFIX.length)
-    const keyBytes = decodeBase64Strict(rawSecret)
-    if (!keyBytes || keyBytes.length === 0) {
-      keyDiagnostics.push({
-        id: key.id,
-        status: key.status,
-        valid: false,
-        error: 'Key material after "whsec_" is not valid non-empty standard Base64.',
-      })
-      diagnostics.push({
-        code: 'INVALID_LOCAL_KEY_FORMAT',
-        severity: 'WARN',
-        message: `Local key "${key.id}" is not valid non-empty Base64 after "whsec_" and was skipped.`,
-        details: { keyId: key.id },
-      })
-      continue
-    }
-
-    const keyBuf = keyBytes.slice()
-    const cryptoKey = await crypto.subtle.importKey(
-      'raw',
-      keyBuf,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify'],
-    )
     keyDiagnostics.push({
       id: key.id,
       status: key.status,
       valid: true,
-      byteLength: keyBytes.length,
+      scheme: material.scheme,
+      byteLength: material.bytes.length,
     })
-    decodedKeys.push({ key, bytes: keyBytes, cryptoKey })
+    decodedKeys.push({ key, scheme: material.scheme, cryptoKey })
   }
 
-  // 5. Canonical byte assembly and full (v1_token × local_key) verification matrix.
+  // 5. Canonical byte assembly and the full matrix of (signature × local key of the same scheme).
   const matrix: MatrixCell[] = []
   const matchedStatuses = new Set<KeyStatus>()
   let anyMatch = false
 
   const canVerifyCrypto =
-    webhookId !== null && webhookTimestamp !== null && v1Tokens.length > 0 && decodedKeys.length > 0
+    webhookId !== null &&
+    webhookTimestamp !== null &&
+    supportedTokens.length > 0 &&
+    decodedKeys.length > 0
 
   if (canVerifyCrypto) {
     const canonicalBytes = concatBytes([
@@ -430,12 +417,12 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
     ])
     const canonicalBuf = canonicalBytes.slice()
 
-    for (const token of v1Tokens) {
+    for (const token of supportedTokens) {
       const sigBytes = token.validBase64 ? decodeBase64Strict(token.value) : null
-      const sigBuf = sigBytes ? sigBytes.slice() : null
 
       for (const dk of decodedKeys) {
-        if (!sigBuf) {
+        if (dk.scheme !== token.version) continue
+        if (!sigBytes) {
           matrix.push({
             tokenIndex: token.index,
             tokenVersion: token.version,
@@ -446,7 +433,7 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
           })
           continue
         }
-        const matched = await crypto.subtle.verify('HMAC', dk.cryptoKey, sigBuf, canonicalBuf)
+        const matched = await verifyWithKey(dk.scheme, dk.cryptoKey, sigBytes, canonicalBuf)
         if (matched) {
           anyMatch = true
           matchedStatuses.add(dk.key.status)
@@ -477,11 +464,25 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
       message: 'All configured local keys were invalid; cannot verify signature.',
     })
   } else if (canVerifyCrypto && !anyMatch) {
+    const schemes = [...new Set(supportedTokens.map((t) => t.version))]
+    const withoutKey = schemes.filter((version) => !decodedKeys.some((dk) => dk.scheme === version))
+    const checked =
+      withoutKey.length === schemes.length
+        ? 'No signature could be checked.'
+        : `Checked ${supportedTokens.length} ${schemes.join(' and ')} signature${supportedTokens.length === 1 ? '' : 's'} against ${decodedKeys.length} usable local key${decodedKeys.length === 1 ? '' : 's'}: no match.`
+    const missing = withoutKey.map(
+      (version) =>
+        ` A ${version} signature needs a "${version === 'v1a' ? 'whpk_' : 'whsec_'}" key, and there is no usable one.`,
+    )
     diagnostics.push({
       code: 'SIGNATURE_VERIFICATION_FAILED',
       severity: 'ERROR',
-      message: `Checked ${v1Tokens.length} v1 signature${v1Tokens.length === 1 ? '' : 's'} against ${decodedKeys.length} usable local key${decodedKeys.length === 1 ? '' : 's'}: no match.`,
-      details: { v1TokenCount: v1Tokens.length, usableKeyCount: decodedKeys.length },
+      message: checked + missing.join(''),
+      details: {
+        v1TokenCount: supportedTokens.filter((t) => t.version === 'v1').length,
+        v1aTokenCount: supportedTokens.filter((t) => t.version === 'v1a').length,
+        usableKeyCount: decodedKeys.length,
+      },
     })
   }
 
@@ -526,7 +527,8 @@ export async function verifyWebhook(input: VerifyInput): Promise<VerificationRes
       rawSignatureHeaders: signatureValues,
       tokens,
       keys: input.keys,
-      decodedKeys: decodedKeys.map(({ key, bytes }) => ({ key, bytes })),
+      decodedKeys,
+      secondsFromMilliseconds,
     })
     hints = [...pendingHints, ...probeHints]
   }

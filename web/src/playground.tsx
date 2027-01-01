@@ -1,5 +1,6 @@
 import { IconPlus } from '@tabler/icons-react'
-import { useEffect, useState } from 'react'
+import { type ClipboardEvent, useEffect, useState } from 'react'
+import { encodeBase64, encodeUtf8 } from '../../src/verify/index.ts'
 import type { KeyStatus } from '../../src/verify/types.ts'
 import { AppHeader } from './app-header.tsx'
 import { useAppState } from './app-state.tsx'
@@ -9,17 +10,28 @@ import { Input } from './components/ui/input.tsx'
 import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { Textarea } from './components/ui/textarea.tsx'
-import { findIgnoredHeaderLines } from './format.ts'
+import {
+  buildCurlCommand,
+  findIgnoredHeaderLines,
+  formatHeadersText,
+  inspectBodyBytes,
+  parseCurlCommand,
+  parseHeaderLines,
+} from './format.ts'
 import { KeyRow, nextKeyId } from './key-row.tsx'
 import {
+  canSignDraft,
   type Diagnosis,
   diagnose,
   draftKey,
   loadPreset,
   type PlaygroundDraft,
   PRESETS,
+  signDraftWithActiveKey,
 } from './playground-draft.ts'
 import {
+  BodyCues,
+  CopyButton,
   DiagnosticFactsStrip,
   ErrorBanner,
   SecondaryDiagnostics,
@@ -56,6 +68,8 @@ export function PlaygroundPage() {
     }
   }, [draft])
 
+  const bodyB64 = encodeBase64(encodeUtf8(draft.bodyText))
+  const bodyCues = inspectBodyBytes(bodyB64, draft.bodyText, true)
   const ignoredLines = findIgnoredHeaderLines(draft.headersText)
 
   const selectPreset = async (presetId: string) => {
@@ -68,6 +82,24 @@ export function PlaygroundPage() {
     const next = await loadPreset(match[0])
     setActivePreset(presetId)
     edit(next, true)
+  }
+
+  const sign = async () => {
+    const signed = await signDraftWithActiveKey(draft)
+    if (signed) edit({ headersText: signed.headersText })
+  }
+
+  const pasteCurl = (ev: ClipboardEvent<HTMLTextAreaElement>) => {
+    const text = ev.clipboardData.getData('text')
+    // Single `-H` lines stay as they are, and only a whole command replaces the draft.
+    const request = /(?:^|[|\s])curl\s/.test(text) ? parseCurlCommand(text) : null
+    if (!request || request.headers.length === 0) return
+    ev.preventDefault()
+    if (draft.headersText.trim() && !activePreset) setPreviousDraft(draft)
+    edit({
+      headersText: formatHeadersText(request.headers),
+      ...(request.body !== null && { bodyText: request.body }),
+    })
   }
 
   return (
@@ -101,6 +133,27 @@ export function PlaygroundPage() {
             Restore previous
           </Button>
         )}
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!canSignDraft(draft)}
+          title="Write the webhook-* headers with the first active whsec_ key"
+          onClick={() => void sign()}
+        >
+          Sign with active key
+        </Button>
+        <CopyButton
+          label="Copy as curl"
+          text={() =>
+            buildCurlCommand(
+              `${window.location.origin}/in/<INGEST_TOKEN>`,
+              'POST',
+              parseHeaderLines(draft.headersText),
+              draft.bodyText,
+              bodyB64,
+            )
+          }
+        />
         <Button
           variant="ghost"
           size="sm"
@@ -158,10 +211,11 @@ export function PlaygroundPage() {
               className="max-h-80 min-h-28 resize-y font-mono text-xs"
               aria-label="Raw headers"
               placeholder={
-                'webhook-id: msg_...\nwebhook-timestamp: 1700000000\nwebhook-signature: v1,...\n(or paste curl -H lines)'
+                'webhook-id: msg_...\nwebhook-timestamp: 1700000000\nwebhook-signature: v1,...\n(or paste a curl command)'
               }
               value={draft.headersText}
               onChange={(ev) => edit({ headersText: ev.target.value })}
+              onPaste={pasteCurl}
             />
             {ignoredLines.length > 0 && (
               <p className="text-[11px] text-amber-400">
@@ -178,6 +232,7 @@ export function PlaygroundPage() {
               value={draft.bodyText}
               onChange={(ev) => edit({ bodyText: ev.target.value })}
             />
+            <BodyCues cues={bodyCues} />
           </Section>
 
           <div className="flex flex-col gap-1">
@@ -205,7 +260,7 @@ export function PlaygroundPage() {
               <VerdictHeadline result={result} />
               <SecondaryDiagnostics result={result} />
               <DiagnosticFactsStrip result={result} />
-              <VerificationReport result={result} body={draft.bodyText} />
+              <VerificationReport result={result} body={draft.bodyText} bodyCues={bodyCues} />
             </>
           )}
           {!result && !error && (

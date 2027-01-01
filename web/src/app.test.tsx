@@ -85,6 +85,9 @@ function stubApi(
     retryChains?: RetryChainSummary[]
     detailFor?: (id: string) => Promise<EventDetail | null>
     config?: Partial<FacilityConfigResponse>
+    pageSize?: number
+    /** The status of `/auth/status` in place of an answer. */
+    authFails?: number
   } = {},
 ) {
   const { access = false } = options
@@ -101,6 +104,7 @@ function stubApi(
     const bearer = new Headers(init.headers).get('Authorization') === `Bearer ${TOKEN}`
     const authorized = bearer || access
     if (url.pathname.endsWith('/auth/status')) {
+      if (options.authFails) return new Response('', { status: options.authFails })
       const auth_method = bearer ? 'bearer' : access ? 'cf_access' : 'none'
       return Response.json({ authorized, auth_method })
     }
@@ -126,13 +130,18 @@ function stubApi(
       }
       if (url.pathname.endsWith('/verification')) {
         const first = url.searchParams.get('after_seq') === '0'
+        if (!first) await held.get('verification')
         return Response.json({ checked: 50, changed: 2, next_after_seq: first ? 50 : null })
       }
       const created = url.pathname.split('/api/facilities/')[1]
       if (created) return Response.json({ ...config, bin_id: created })
       if (url.pathname.endsWith('/ingest-token')) changes.ingest_token = 'replaced-canary'
       if (url.pathname.endsWith('/keys')) {
-        changes.configured_keys = (body as KeyUpdate[]).map(({ id, status }) => ({ id, status }))
+        changes.configured_keys = (body as KeyUpdate[]).map(({ id, status }) => ({
+          id,
+          status,
+          scheme: 'v1',
+        }))
       }
       return Response.json({ ...config, ...changes })
     }
@@ -141,12 +150,15 @@ function stubApi(
       const all =
         options.events ?? [summary('c', 3), summary('b', 2), summary('a', 1)].slice(3 - received)
       const part = url.searchParams.get('webhook_id_contains') ?? ''
-      const events = cleared ? [] : all.filter((ev) => (ev.webhook_id ?? '').includes(part))
+      const before = Number(url.searchParams.get('before_seq') ?? Number.POSITIVE_INFINITY)
+      const found = all.filter((ev) => (ev.webhook_id ?? '').includes(part) && ev.seq < before)
+      const events = cleared ? [] : found.slice(0, options.pageSize)
       if (!url.searchParams.has('since_seq')) await slowList
       return Response.json({
         events,
         retry_chains: options.retryChains ?? [],
         latest_seq: cleared ? 0 : options.events ? options.events.length : received,
+        has_more: !cleared && events.length < found.length,
       })
     }
     const id = url.pathname.split('/evt_')[1] ?? ''
@@ -298,6 +310,112 @@ describe('Live Inspector', () => {
     inFeed('msg_c')
   })
 
+  it('reloads only the list for a new event, and the open event only for a retry', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const retry = (total_attempts: number) => ({
+      attempt_number: 1,
+      total_attempts,
+      backoff_delta_ms: null,
+      stale_timestamp_reused: false,
+    })
+    const events = [summary('a', 1, { retry: retry(1) })]
+    const { requests } = stubApi({
+      events,
+      detailFor: (id) =>
+        detail(id, {
+          retry_chain: {
+            webhook_id: 'msg_a',
+            total_attempts: events.at(-1)?.retry?.total_attempts ?? 0,
+            first_received_at: 0,
+            latest_received_at: 0,
+            has_stale_timestamp_reuse: false,
+            attempts: [],
+          },
+        }),
+    })
+    openApp('/?event=evt_a')
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    const reloads = (from: number) =>
+      requests.slice(from).filter((path) => !path.includes('since_seq'))
+
+    let before = requests.length
+    events.unshift(summary('b', 2))
+    await screen.findByText('msg_b', {}, { timeout: 4_000 })
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    expect(reloads(before)).toEqual(['/api/events?limit=100'])
+
+    before = requests.length
+    events.splice(0, 2, summary('c', 3), summary('b', 2), summary('a', 1, { retry: retry(2) }))
+    await waitFor(
+      () => expect(reloads(before)).toEqual(['/api/events?limit=100', '/api/events/evt_a']),
+      { timeout: 4_000 },
+    )
+
+    // The button reloads everything.
+    before = requests.length
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() =>
+      expect(reloads(before).sort()).toEqual([
+        '/api/config',
+        '/api/events/evt_a',
+        '/api/events?limit=100',
+        '/api/facilities',
+      ]),
+    )
+  }, 10_000)
+
+  it('loads older events on request', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { requests } = stubApi({
+      events: [summary('c', 3), summary('b', 2), summary('a', 1)],
+      pageSize: 2,
+    })
+    openApp('/')
+    await screen.findByText('msg_b')
+    expect(screen.queryByText('msg_a')).toBeNull()
+    screen.getByText('Latest 2 events · seq #3')
+    fireEvent.click(screen.getByRole('button', { name: 'Load older events' }))
+    await screen.findByText('msg_a')
+    expect(requests).toContain('/api/events?limit=100&before_seq=2')
+    screen.getByText('3 events · seq #3')
+    expect(screen.queryByRole('button', { name: 'Load older events' })).toBeNull()
+  })
+
+  it('moves with the keys in the order of the grouped rows, and leaves the search with Escape', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi({
+      events: [
+        summary('r2', 3, { webhook_id: 'msg_retry' }),
+        summary('solo', 2),
+        summary('r1', 1, { webhook_id: 'msg_retry' }),
+      ],
+    })
+    openApp('/?event=evt_r2')
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Group retries' }))
+    fireEvent.keyDown(document.body, { key: '/' })
+    const search = input('webhook-id')
+    expect(document.activeElement).toBe(search)
+    fireEvent.keyDown(search, { key: 'j' })
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(document.activeElement).not.toBe(search)
+    for (const [key, next] of [
+      ['j', 'evt_r1'],
+      ['ArrowDown', 'evt_solo'],
+      ['k', 'evt_r1'],
+    ] as const) {
+      fireEvent.keyDown(document.body, { key })
+      await waitFor(() => expect(window.location.search).toBe(`?event=${next}`))
+    }
+  })
+
+  it('says on the login page why the stored token could not be checked', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi({ authFails: 503 })
+    openApp('/')
+    expect((await screen.findByRole('alert')).textContent).toBe('HTTP 503')
+    screen.getByText('Connect to Facility')
+  })
+
   it('tells a filter without a match from an empty bin', async () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
     stubApi()
@@ -429,7 +547,7 @@ describe('Live Inspector', () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
     const { writes } = stubApi({
       events: [],
-      config: { configured_keys: [{ id: 'a', status: 'active' }] },
+      config: { configured_keys: [{ id: 'a', status: 'active', scheme: 'v1' }] },
     })
     openApp('/')
     fireEvent.click(await screen.findByRole('button', { name: 'Send test webhook' }))
@@ -439,14 +557,30 @@ describe('Live Inspector', () => {
     expect(writes[1]).toEqual(['/api/test-webhook', undefined])
   })
 
-  it('verifies every batch of stored events again', async () => {
+  it('offers no test webhook with only a public key, and shows its scheme', async () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
-    const { requests, writes } = stubApi()
+    stubApi({
+      events: [],
+      config: { configured_keys: [{ id: 'a', status: 'active', scheme: 'v1a' }] },
+    })
+    openApp('/')
+    await screen.findByText(/^To send a signed test webhook from here, add a whsec_ signing key/)
+    expect(screen.queryByRole('button', { name: 'Send test webhook' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }))
+    await screen.findByText('v1a')
+  })
+
+  it('verifies every batch of stored events again, and counts them meanwhile', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { requests, writes, hold } = stubApi()
+    const release = hold('verification')
     openApp('/')
     fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Verify stored events again' }))
     const before = requests.length
     await confirm('Verify again')
+    await screen.findByRole('button', { name: 'Verifying… (50 checked)' })
+    release()
     await screen.findByText('Events verified: 100. Verdicts changed: 4.')
     expect(writes.map(([path]) => path)).toEqual([
       '/api/events/verification?after_seq=0',
@@ -477,6 +611,36 @@ describe('Live Inspector', () => {
     await waitFor(() =>
       expect(writes[1]).toEqual(['/api/config', { max_events: 2000, retention_days: 7 }]),
     )
+  })
+
+  it('sends limits that are not valid to the server, and does not ask about them', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi()
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    const save = await screen.findByRole<HTMLButtonElement>('button', { name: 'Save limits' })
+    fireEvent.change(input('Max events'), { target: { value: '' } })
+    fireEvent.click(save)
+    await waitFor(() =>
+      expect(writes).toEqual([['/api/config', { max_events: 0, retention_days: 14 }]]),
+    )
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('refuses a bin ID that the Worker would refuse, without a request', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi()
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    const other = await screen.findByLabelText<HTMLInputElement>('Another bin')
+    fireEvent.change(other, { target: { value: 'bad bin!' } })
+    screen.getByText('A bin ID has 1 to 64 letters, digits, "_" or "-".')
+    expect(other.getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create' }).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }))
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    expect(window.location.search).toBe('')
+    expect(writes).toEqual([])
   })
 
   it('deletes a bin and goes to the default one, which has no such action', async () => {
@@ -762,6 +926,50 @@ describe('Playground', () => {
     fireEvent.change(input('Simulated arrival Unix sec'), { target: { value: 'soon' } })
     await screen.findByRole('alert')
     expect(screen.queryByRole('heading', { name: /INVALID/ })).toBeNull()
+  })
+
+  it('fills the form from a pasted curl command, and signs it again', async () => {
+    const { requests } = stubApi()
+    openApp('/playground')
+    const headers = await screen.findByLabelText<HTMLTextAreaElement>('Raw headers')
+    const paste = (text: string) =>
+      fireEvent.paste(headers, { clipboardData: { getData: () => text } })
+    // Single lines go into the field as they are.
+    expect(paste(`-H 'webhook-id: msg_1'`)).toBe(true)
+    const command = `curl -X POST 'https://a.test' \\\n  -H 'webhook-id: msg_curl' \\\n  -H "x-other: 1" \\\n  --data-raw '{"a": 1}\n'`
+    expect(paste(command)).toBe(false)
+    expect(headers.value).toBe('webhook-id: msg_curl\nx-other: 1')
+    expect(input('Raw body').value).toBe('{"a": 1}\n')
+    screen.getAllByText('Body: Trailing \\n')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign with active key' }))
+    await screen.findByRole('heading', { name: 'VALID: Signature matches primary' })
+    expect(headers.value).toMatch(
+      /^webhook-id: msg_curl\nx-other: 1\nwebhook-timestamp: \d+\nwebhook-signature: v1,/,
+    )
+
+    const writeText = vi.fn(async (_text: string) => {})
+    vi.stubGlobal('navigator', { ...window.navigator, clipboard: { writeText } })
+    fireEvent.click(screen.getByRole('button', { name: 'Copy as curl' }))
+    await screen.findByRole('button', { name: 'Copied!' })
+    expect(writeText.mock.calls[0]?.[0]).toContain(`--data-raw '{"a": 1}\n'`)
+    expect(requests).toEqual([])
+  })
+
+  it('verifies v1a, and says so when only keys of the other scheme are there', async () => {
+    stubApi()
+    openApp('/playground')
+    fireEvent.change(await screen.findByLabelText('Load example preset'), {
+      target: { value: 'v1a' },
+    })
+    await screen.findByRole('heading', { name: 'VALID: Signature matches public' })
+    expect(
+      screen.getByRole<HTMLButtonElement>('button', { name: 'Sign with active key' }).disabled,
+    ).toBe(true)
+    fireEvent.change(input('Signing secret'), { target: { value: 'whsec_c2VjcmV0' } })
+    await screen.findByText('No v1a key (needs whpk_...)')
+    // Nothing was checked, so nothing is ruled out.
+    expect(screen.queryByText('What to Check')).toBeNull()
   })
 
   it('blames the key and not the age of an old webhook, and claims no probe that did not run', async () => {

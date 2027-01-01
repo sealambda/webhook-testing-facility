@@ -28,9 +28,10 @@ Except for `/api/facilities`, these paths use the facility `default`. For
 [another facility](configuration.md#facilities), use `/in/:binId/:ingestToken`
 and `/api/facilities/:binId/*`.
 
-Send the read token as `Authorization: Bearer <READ_TOKEN>`. Times are Unix
-milliseconds, except `webhook_timestamp`, which is the header as the sender sent
-it.
+Send the read token as `Authorization: Bearer <READ_TOKEN>`. Behind
+[Cloudflare Access](configuration.md#cloudflare-access), its JWT can replace the
+token. Times are Unix milliseconds, except `webhook_timestamp`, which is the
+header as the sender sent it.
 
 ## Receive a webhook
 
@@ -52,19 +53,22 @@ of the facility, or with 401 when `strict_reject` is on and the verdict is
 
 ## List events
 
-`GET /api/events` returns `events`, the `retry_chains` of their webhook IDs, and
-`latest_seq`, the highest `seq` in the facility. Filters combine.
+`GET /api/events` returns `events`, the `retry_chains` of their webhook IDs,
+`latest_seq`, the highest `seq` in the facility, and `has_more`, which says
+whether more events match after this page. Filters combine.
 
 | Parameter             | Description                                                                                |
 | --------------------- | ------------------------------------------------------------------------------------------ |
 | `limit`               | How many events to return, 1 to 200. The default is 50, and a higher number counts as 200. |
 | `since_seq`           | Only events with a higher `seq`, oldest first. Without it, the newest event comes first.   |
+| `before_seq`          | Only events with a lower `seq`, newest first. It cannot be used with `since_seq`.          |
 | `webhook_id`          | Only events with exactly this `webhook-id`.                                                |
 | `webhook_id_contains` | Only events with this text in the `webhook-id`. Case matters.                              |
 | `sig_status`          | Only events with this [verdict](diagnostics.md#verdicts).                                  |
 
 To follow new events, pass the `seq` of the last event that you read as
-`since_seq`.
+`since_seq`. To read older events, pass the `seq` of the last event of a page as
+`before_seq`, until `has_more` is `false`.
 
 An event in the list has `cause`, the code of the diagnostic that explains its
 verdict best, and `retry`, its place among the attempts with the same
@@ -102,10 +106,10 @@ One request verifies up to 50 events, the oldest first:
 ## Store a test webhook
 
 `PUT /api/test-webhook` signs a webhook with fixed content and the first active
-key, stores it, and returns its `event_id` and `verdict`. The answer does not
-depend on `chaos_status` or `response_delay_ms`, but the event shows the status
-that a sender would get. The request has no body, and the Worker sends nothing
-over the network.
+`whsec_` key, stores it, and returns its `event_id` and `verdict`. The answer
+does not depend on `chaos_status` or `response_delay_ms`, but the event shows
+the status that a sender would get. The request has no body, and the Worker
+sends nothing over the network.
 
 ## List the facilities
 
@@ -134,8 +138,9 @@ Unknown names are ignored.
 
 The answer, like that of `GET /api/config`, also has `ingest_token`, which is
 `null` if the facility has none, `old_ingest_token_expires_at`, which is `null`
-unless a replaced token still works, and `configured_keys`, the ID and the
-status of each signing key. No answer contains a signing secret or an old token.
+unless a replaced token still works, and `configured_keys`, the ID, the status
+and the `scheme` of each signing key. The scheme is `v1` or `v1a`, and is absent
+if the key is malformed. No answer contains a signing secret or an old token.
 
 ```bash
 curl -sS -X PATCH "$WTF_URL/api/config" \
@@ -146,8 +151,9 @@ curl -sS -X PATCH "$WTF_URL/api/config" \
 ## Replace the signing keys
 
 `PUT /api/keys` takes a JSON array with every key that the facility should have,
-10 at most, and returns the settings. A key without a `secret` keeps the one
-that is stored for its `id`. This request rotates a key:
+10 at most, and returns the settings. A `secret` is a `whsec_` secret or a
+`whpk_` [public key](configuration.md#signing-secrets). A key without a `secret`
+keeps the one that is stored for its `id`. This request rotates a key:
 
 ```bash
 curl -sS -X PUT "$WTF_URL/api/keys" \
@@ -166,17 +172,17 @@ hours. The request has no body.
 
 An error has the form `{"error":"<CODE>","message":"<text>"}`.
 
-| Status | Code                          | Cause                                                       |
-| ------ | ----------------------------- | ----------------------------------------------------------- |
-| 400    | `INVALID_BIN_ID`              | The bin ID has a character or a length that is not allowed. |
-| 400    | `INVALID_QUERY`               | A query parameter is not valid.                             |
-| 400    | `INVALID_JSON`                | The body of the request is not JSON.                        |
-| 400    | `INVALID_CONFIG`              | A setting is out of range, or a key is not valid.           |
-| 401    | `UNAUTHORIZED`                | The token is missing or wrong.                              |
-| 404    | `EVENT_NOT_FOUND`             | The event does not exist, or the facility deleted it.       |
-| 404    | `NOT_FOUND`                   | The path does not exist.                                    |
-| 405    | `METHOD_NOT_ALLOWED`          | The `Allow` header names the right methods.                 |
-| 409    | `BIN_NOT_DELETABLE`           | The configuration of the Worker names this facility.        |
-| 409    | `NO_SIGNING_KEY`              | No key of the facility can sign a test webhook.             |
-| 413    | `PAYLOAD_TOO_LARGE`           | The body is larger than `MAX_BODY_BYTES`.                   |
-| 503    | `INGEST_TOKEN_NOT_CONFIGURED` | The facility has no ingest token.                           |
+| Status | Code                          | Cause                                                                        |
+| ------ | ----------------------------- | ---------------------------------------------------------------------------- |
+| 400    | `INVALID_BIN_ID`              | The bin ID has a character or a length that is not allowed.                  |
+| 400    | `INVALID_QUERY`               | A query parameter is not valid.                                              |
+| 400    | `INVALID_JSON`                | The body of the request is not JSON.                                         |
+| 400    | `INVALID_CONFIG`              | A setting is out of range, or a key is not valid.                            |
+| 401    | `UNAUTHORIZED`                | The token is missing or wrong.                                               |
+| 404    | `EVENT_NOT_FOUND`             | The event does not exist, or the facility deleted it.                        |
+| 404    | `NOT_FOUND`                   | The path does not exist.                                                     |
+| 405    | `METHOD_NOT_ALLOWED`          | The `Allow` header names the right methods.                                  |
+| 409    | `BIN_NOT_DELETABLE`           | The configuration of the Worker names this facility.                         |
+| 409    | `NO_SIGNING_KEY`              | No key of the facility can sign a test webhook. A `whpk_` key only verifies. |
+| 413    | `PAYLOAD_TOO_LARGE`           | The body is larger than `MAX_BODY_BYTES`.                                    |
+| 503    | `INGEST_TOKEN_NOT_CONFIGURED` | The facility has no ingest token.                                            |

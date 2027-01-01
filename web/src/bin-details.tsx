@@ -1,7 +1,7 @@
 import { IconChevronDown, IconPlus } from '@tabler/icons-react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import type { FacilityConfigResponse } from '../../src/api.ts'
+import { BIN_ID_RE, type FacilityConfigResponse } from '../../src/api.ts'
 import { encodeBase64 } from '../../src/verify/index.ts'
 import { createBin, patchConfig, putKeys, replaceIngestToken, reverifyEvents } from './api.ts'
 import { Button } from './components/ui/button.tsx'
@@ -13,8 +13,14 @@ import { ConfirmDialog } from './confirm-dialog.tsx'
 import { ingestEndpointUrl } from './format.ts'
 import { KeyRow, nextKeyId } from './key-row.tsx'
 import { type DraftKey, draftKey } from './playground-draft.ts'
-import { configQuery, facilityKey } from './queries.ts'
+import { configQuery, facilitiesQuery, facilityKey } from './queries.ts'
 import { CopyButton, ErrorBanner, ToneBadge } from './report.tsx'
+
+const MAX_EVENTS = 10_000
+const MAX_RETENTION_DAYS = 90
+
+const isIntegerUpTo = (text: string, max: number) =>
+  /^[0-9]+$/.test(text) && Number(text) >= 1 && Number(text) <= max
 
 /** A key that the Worker has, or a new one. Only a new one has a `secret`. */
 type KeyDraft = DraftKey & { saved: boolean }
@@ -80,8 +86,10 @@ export function BinDetails(props: {
     },
   })
 
+  const [checkedEvents, setCheckedEvents] = useState<number | null>(null)
   const reverify = useMutation({
-    mutationFn: () => reverifyEvents(bin, token),
+    onMutate: () => setCheckedEvents(null),
+    mutationFn: () => reverifyEvents(bin, token, ({ checked }) => setCheckedEvents(checked)),
     // Also after an error, because the batches before it are saved.
     onSettled: () => queryClient.invalidateQueries({ queryKey: facilityKey(bin) }),
   })
@@ -104,8 +112,13 @@ export function BinDetails(props: {
   // Not part of Open: a created bin has its own token, so it refuses the shared INGEST_TOKEN.
   const create = useMutation({
     mutationFn: (next: string) => createBin(next, token),
-    onSuccess: (created) => onOpen(created.bin_id),
+    onSuccess: (created) => {
+      onOpen(created.bin_id)
+      return queryClient.invalidateQueries({ queryKey: facilitiesQuery(token).queryKey })
+    },
   })
+  const otherBinId = otherBin.trim()
+  const isOtherBinInvalid = otherBinId !== '' && !BIN_ID_RE.test(otherBinId)
 
   const addKey = (draft: KeyDraft[], secret: string) => {
     const status = draft.some((key) => key.status === 'active') ? 'staged' : 'active'
@@ -179,9 +192,12 @@ export function BinDetails(props: {
                           // biome-ignore lint/suspicious/noArrayIndexKey: two keys can share an id
                           <li key={index} className="flex items-center justify-between gap-2">
                             <code className="truncate font-mono">{key.id}</code>
-                            <ToneBadge tone={key.status === 'active' ? 'ok' : 'neutral'}>
-                              {key.status}
-                            </ToneBadge>
+                            <span className="flex gap-1">
+                              {key.scheme && <ToneBadge tone="neutral">{key.scheme}</ToneBadge>}
+                              <ToneBadge tone={key.status === 'active' ? 'ok' : 'neutral'}>
+                                {key.status}
+                              </ToneBadge>
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -207,7 +223,11 @@ export function BinDetails(props: {
                         disabled={reverify.isPending}
                         onClick={() => setConfirming('verify')}
                       >
-                        {reverify.isPending ? 'Verifying…' : 'Verify stored events again'}
+                        {!reverify.isPending
+                          ? 'Verify stored events again'
+                          : checkedEvents === null
+                            ? 'Verifying…'
+                            : `Verifying… (${checkedEvents} checked)`}
                       </Button>
                     </div>
                     {reverify.data && (
@@ -284,10 +304,14 @@ export function BinDetails(props: {
                 noValidate
                 onSubmit={(ev) => {
                   ev.preventDefault()
+                  const valid =
+                    isIntegerUpTo(maxEvents, MAX_EVENTS) &&
+                    isIntegerUpTo(retentionDays, MAX_RETENTION_DAYS)
                   const fewer =
                     Number(maxEvents) < config.max_events ||
                     Number(retentionDays) < config.retention_days
-                  if (fewer) setConfirming('limits')
+                  // The server refuses a value that is not valid, and deletes nothing.
+                  if (valid && fewer) setConfirming('limits')
                   else saveLimits.mutate()
                 }}
               >
@@ -298,7 +322,7 @@ export function BinDetails(props: {
                       className="w-full font-mono tabular-nums"
                       type="number"
                       min={1}
-                      max={10000}
+                      max={MAX_EVENTS}
                       value={maxEvents}
                       onChange={(ev) => setLimits({ ...limits, maxEvents: ev.target.value })}
                     />
@@ -309,7 +333,7 @@ export function BinDetails(props: {
                       className="w-full font-mono tabular-nums"
                       type="number"
                       min={1}
-                      max={90}
+                      max={MAX_RETENTION_DAYS}
                       value={retentionDays}
                       onChange={(ev) => setLimits({ ...limits, retentionDays: ev.target.value })}
                     />
@@ -335,7 +359,7 @@ export function BinDetails(props: {
             className="flex flex-col gap-1.5 border-t pt-2.5"
             onSubmit={(ev) => {
               ev.preventDefault()
-              onOpen(otherBin.trim() || 'default')
+              if (!isOtherBinInvalid) onOpen(otherBinId || 'default')
             }}
           >
             <Label htmlFor="other-bin" className="text-[11px] text-muted-foreground">
@@ -348,6 +372,8 @@ export function BinDetails(props: {
                 className="font-mono"
                 autoComplete="off"
                 autoCapitalize="none"
+                aria-invalid={isOtherBinInvalid}
+                aria-describedby={isOtherBinInvalid ? 'other-bin-error' : undefined}
                 value={otherBin}
                 onChange={(ev) => setOtherBin(ev.target.value)}
               />
@@ -356,12 +382,17 @@ export function BinDetails(props: {
               </Button>
               <Button
                 variant="outline"
-                disabled={!otherBin.trim() || create.isPending}
-                onClick={() => create.mutate(otherBin.trim())}
+                disabled={!otherBinId || isOtherBinInvalid || create.isPending}
+                onClick={() => create.mutate(otherBinId)}
               >
                 Create
               </Button>
             </div>
+            {isOtherBinInvalid && (
+              <p id="other-bin-error" className="text-[11px] text-destructive">
+                A bin ID has 1 to 64 letters, digits, "_" or "-".
+              </p>
+            )}
             <ErrorBanner error={create.error} />
           </form>
         </PopoverContent>

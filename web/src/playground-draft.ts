@@ -1,6 +1,14 @@
-import { encodeBase64, encodeHex, encodeUtf8, verifyWebhook } from '../../src/verify/index.ts'
+import {
+  encodeBase64,
+  encodeHex,
+  encodeUtf8,
+  findSigningKey,
+  hmacSha256,
+  signV1,
+  verifyWebhook,
+} from '../../src/verify/index.ts'
 import type { LocalKey, VerificationResult } from '../../src/verify/types.ts'
-import { parseHeaderLines } from './format.ts'
+import { formatHeadersText, parseHeaderLines } from './format.ts'
 
 export interface DraftKey extends LocalKey {
   /** Identifies the row, because the user can edit the id. */
@@ -24,8 +32,18 @@ const DEMO_BYTES = new Uint8Array(32).map((_, i) => (i + 17) & 0xff)
 const DEMO_BYTES_ALT = new Uint8Array(32).map((_, i) => (i + 81) & 0xff)
 const DEMO_KEY_PRIMARY = `whsec_${encodeBase64(DEMO_BYTES)}`
 const DEMO_KEY_RETIRING = `whsec_${encodeBase64(DEMO_BYTES_ALT)}`
+// A fixed Ed25519 key pair for the example only: the seed of the private key, and its public key.
+const DEMO_ED25519_SEED = new Uint8Array(32).map((_, i) => i + 33)
+const DEMO_KEY_PUBLIC = 'whpk_5/FioQvsVZr+oZXk3OhLaVaNXSywlj60RsBoXisX8vA='
+/** What comes before the seed in a PKCS #8 private key (RFC 8410). */
+const ED25519_PKCS8_PREFIX = [
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]
 const DEMO_ID = 'msg_playground_demo_001'
 const DEMO_BODY = '{\n  "type": "invoice.paid",\n  "amount": 4200\n}'
+
+const UNIX_SECONDS_RE = /^[0-9]+$/
+const SIGNED_HEADERS = new Set(['webhook-id', 'webhook-timestamp', 'webhook-signature'])
 
 let nextRowId = 0
 export function draftKey(key: LocalKey): DraftKey {
@@ -34,6 +52,7 @@ export function draftKey(key: LocalKey): DraftKey {
 }
 
 const primaryKey = () => draftKey({ id: 'primary', status: 'active', secret: DEMO_KEY_PRIMARY })
+const publicKey = () => draftKey({ id: 'public', status: 'active', secret: DEMO_KEY_PUBLIC })
 const retiringKey = () => draftKey({ id: 'old-key', status: 'retiring', secret: DEMO_KEY_RETIRING })
 
 export const INITIAL_DRAFT: PlaygroundDraft = {
@@ -46,6 +65,7 @@ export const INITIAL_DRAFT: PlaygroundDraft = {
 export const PRESETS = [
   ['valid', 'Valid v1'],
   ['rotation', 'Dual Rotation'],
+  ['v1a', 'Asymmetric v1a (Ed25519)'],
   ['literal_key', 'Literal whsec_ Bug'],
   ['reserialized', 'Re-serialized JSON Bug'],
   ['hex_sig', 'Hex Signature Bug'],
@@ -54,17 +74,28 @@ export const PRESETS = [
   ['svix', 'Legacy svix-* Headers'],
 ] as const
 
+function trimmedKeys(draft: PlaygroundDraft): LocalKey[] {
+  return draft.keys
+    .map(({ id, status, secret }) => ({ id: id.trim() || 'key', status, secret: secret.trim() }))
+    .filter((key) => key.secret.length > 0)
+}
+
+export function canSignDraft(draft: PlaygroundDraft): boolean {
+  return findSigningKey(trimmedKeys(draft)) !== null
+}
+
 type PresetId = (typeof PRESETS)[number][0]
 
-async function hmacSha256(keyBytes: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
+async function signEd25519(message: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
-    'raw',
-    keyBytes.slice(),
-    { name: 'HMAC', hash: 'SHA-256' },
+    'pkcs8',
+    new Uint8Array([...ED25519_PKCS8_PREFIX, ...DEMO_ED25519_SEED]),
+    { name: 'Ed25519' },
     false,
     ['sign'],
   )
-  return new Uint8Array(await crypto.subtle.sign('HMAC', key, message.slice()))
+  const signature = await crypto.subtle.sign({ name: 'Ed25519' }, key, encodeUtf8(message).slice())
+  return new Uint8Array(signature)
 }
 
 async function presetSignature(preset: PresetId, timestamp: number): Promise<string> {
@@ -82,6 +113,8 @@ async function presetSignature(preset: PresetId, timestamp: number): Promise<str
       const active = await signBase64(DEMO_BYTES, DEMO_BODY)
       return `v1,${retiring}${preset === 'rotation' ? ' ' : ','}v1,${active}`
     }
+    case 'v1a':
+      return `v1a,${encodeBase64(await signEd25519(`${DEMO_ID}.${timestamp}.${DEMO_BODY}`))}`
     case 'literal_key':
       return `v1,${await signBase64(encodeUtf8(DEMO_KEY_PRIMARY), DEMO_BODY)}`
     case 'reserialized':
@@ -103,16 +136,49 @@ export async function loadPreset(preset: PresetId): Promise<PlaygroundDraft> {
     keys:
       preset === 'rotation' || preset === 'comma_sig'
         ? [primaryKey(), retiringKey()]
-        : [primaryKey()],
+        : [preset === 'v1a' ? publicKey() : primaryKey()],
     headersText: `${prefix}-id: ${DEMO_ID}\n${prefix}-timestamp: ${timestamp}\n${prefix}-signature: ${signature}`,
   }
+}
+
+/**
+ * Signs the draft with its first active `whsec_` key, and replaces the three headers of Standard
+ * Webhooks. An existing webhook-id and all other headers stay. Null if no key can sign.
+ */
+export async function signDraftWithActiveKey(
+  draft: PlaygroundDraft,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): Promise<PlaygroundDraft | null> {
+  const keyBytes = findSigningKey(trimmedKeys(draft))
+  if (!keyBytes) return null
+  const headers = parseHeaderLines(draft.headersText)
+  const id =
+    headers.find(([name, value]) => name.toLowerCase() === 'webhook-id' && value)?.[1] ??
+    `msg_playground_${encodeHex(crypto.getRandomValues(new Uint8Array(8)))}`
+  const receivedAt = draft.receivedAt.trim()
+  const timestamp = UNIX_SECONDS_RE.test(receivedAt) ? receivedAt : String(nowSec)
+  const signed = new Map([
+    ['webhook-id', id],
+    ['webhook-timestamp', timestamp],
+    ['webhook-signature', await signV1(keyBytes, id, timestamp, encodeUtf8(draft.bodyText))],
+  ])
+  const next: [string, string][] = []
+  for (const [name, value] of headers) {
+    const lower = name.toLowerCase()
+    const replacement = signed.get(lower)
+    if (replacement !== undefined) next.push([name, replacement])
+    // Without this, a repeated header would keep its old value, or come twice.
+    else if (!SIGNED_HEADERS.has(lower)) next.push([name, value])
+    signed.delete(lower)
+  }
+  return { ...draft, headersText: formatHeadersText([...next, ...signed]) }
 }
 
 /** Verifies the draft in the browser, without any request. */
 export async function diagnose(draft: PlaygroundDraft): Promise<Diagnosis> {
   if (!draft.headersText.trim()) return { result: null, error: '' }
   const receivedAt = draft.receivedAt.trim()
-  if (receivedAt && !/^[0-9]+$/.test(receivedAt)) {
+  if (receivedAt && !UNIX_SECONDS_RE.test(receivedAt)) {
     return {
       result: null,
       error: 'Simulated arrival time must be an integer Unix timestamp in seconds.',
@@ -122,9 +188,7 @@ export async function diagnose(draft: PlaygroundDraft): Promise<Diagnosis> {
   const result = await verifyWebhook({
     headers: parseHeaderLines(draft.headersText),
     rawBody: encodeUtf8(draft.bodyText),
-    keys: draft.keys
-      .map(({ id, status, secret }) => ({ id: id.trim() || 'key', status, secret: secret.trim() }))
-      .filter((key) => key.secret.length > 0),
+    keys: trimmedKeys(draft),
     receivedAtMs,
     nowMs: receivedAtMs,
   })

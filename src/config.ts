@@ -1,3 +1,4 @@
+import { BIN_ID_RE } from './api.ts'
 import type { KeyStatus, LocalKey } from './verify/types.ts'
 
 export const DEFAULT_BIN_ID = 'default'
@@ -10,7 +11,8 @@ export const MAX_RESPONSE_DELAY_MS = 5_000
 export const MAX_EVENTS_LIMIT = 10_000
 export const MAX_RETENTION_DAYS = 90
 
-const BIN_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
+/** A team name of Cloudflare Access is one DNS label, so this never names another host. */
+const CF_ACCESS_TEAM_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/
 export const VALID_KEY_STATUSES = new Set<KeyStatus>(['active', 'retiring', 'staged'])
 
 type Env = Cloudflare.Env
@@ -19,6 +21,12 @@ interface RawFacilityEntry {
   ingest_token?: string
   read_token?: string
   signing_secrets?: unknown
+}
+
+export interface CfAccessConfig {
+  /** `<team>.cloudflareaccess.com`, without a scheme. */
+  teamDomain: string
+  audiences: string[]
 }
 
 export interface FacilityCredentials {
@@ -190,13 +198,32 @@ export function resolveFacilityCredentials(env: Env, binId: string): FacilityCre
   }
 }
 
+/** Null unless every part is valid, so an incomplete configuration never lets anybody in. */
+function parseCfAccess(env: Env): CfAccessConfig | null {
+  if (!parseBooleanFlag(env.ALLOW_CF_ACCESS_AUTH)) return null
+  const teamDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https:\/\//, '')
+    .replace(/\/$/, '')
+  const audiences = (env.CF_ACCESS_AUD ?? '')
+    .split(',')
+    .map((aud) => aud.trim())
+    .filter((aud) => aud.length > 0)
+  return CF_ACCESS_TEAM_DOMAIN_RE.test(teamDomain) && audiences.length > 0
+    ? { teamDomain, audiences }
+    : null
+}
+
 export function getEnvDefaults(env: Env): {
   maxBodyBytes: number
   strictReject: boolean
   defaultMaxEvents: number
   defaultRetentionDays: number
+  cfAccess: CfAccessConfig | null
   allowCfAccessAuth: boolean
 } {
+  const cfAccess = parseCfAccess(env)
   return {
     maxBodyBytes: parsePositiveInt(
       env.MAX_BODY_BYTES,
@@ -217,6 +244,7 @@ export function getEnvDefaults(env: Env): {
       1,
       MAX_RETENTION_DAYS,
     ),
-    allowCfAccessAuth: parseBooleanFlag(env.ALLOW_CF_ACCESS_AUTH, false),
+    cfAccess,
+    allowCfAccessAuth: cfAccess !== null,
   }
 }

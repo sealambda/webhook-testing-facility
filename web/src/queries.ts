@@ -1,4 +1,9 @@
-import { keepPreviousData, QueryClient, queryOptions } from '@tanstack/react-query'
+import {
+  infiniteQueryOptions,
+  keepPreviousData,
+  QueryClient,
+  queryOptions,
+} from '@tanstack/react-query'
 import {
   fetchAuthStatus,
   fetchConfig,
@@ -6,6 +11,7 @@ import {
   fetchEvents,
   fetchFacilities,
 } from './api.ts'
+import { mergeEventPages } from './feed.ts'
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -26,6 +32,7 @@ export const authQuery = (bin: string, token: string) =>
   })
 
 export const facilityKey = (bin: string) => ['facility', bin]
+export const eventsKey = (bin: string) => [...facilityKey(bin), 'events'] as const
 
 export const configQuery = (bin: string, token: string) =>
   queryOptions({
@@ -33,21 +40,25 @@ export const configQuery = (bin: string, token: string) =>
     queryFn: () => fetchConfig(bin, token),
   })
 
-/** The same for every bin, but under the key of one, so that Refresh also finds new bins. */
-export const facilitiesQuery = (bin: string, token: string) =>
+/** The same for every bin, so it is not under the key of one. */
+export const facilitiesQuery = (token: string) =>
   queryOptions({
-    queryKey: [...facilityKey(bin), 'facilities'],
+    queryKey: ['facilities'],
     queryFn: () => fetchFacilities(token),
   })
 
+/** The newest events first. Each further page holds older ones. */
 export const eventsQuery = (
   bin: string,
   token: string,
   filters: { sigStatus: string | undefined; webhookIdContains: string | undefined },
 ) =>
-  queryOptions({
-    queryKey: [...facilityKey(bin), 'events', filters],
-    queryFn: () => fetchEvents(bin, token, filters),
+  infiniteQueryOptions({
+    queryKey: [...eventsKey(bin), filters],
+    queryFn: ({ pageParam }) => fetchEvents(bin, token, { ...filters, beforeSeq: pageParam }),
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.events.at(-1)?.seq : undefined),
+    select: mergeEventPages,
     placeholderData: keepPreviousData,
   })
 
@@ -57,7 +68,7 @@ export const eventsQuery = (
  */
 export const latestSeqQuery = (bin: string, token: string, sinceSeq: number) =>
   queryOptions({
-    // Not under `facilityKey`, because a change of this query is what invalidates that key.
+    // Not under `facilityKey`, because a change of this query is what reloads the events.
     queryKey: ['latest-seq', bin, sinceSeq],
     queryFn: async () => (await fetchEvents(bin, token, { sinceSeq, limit: 1 })).latest_seq,
   })

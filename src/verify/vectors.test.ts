@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { concatBytes, encodeBase64, encodeHex, encodeUtf8 } from './base64.ts'
+import { concatBytes, decodeBase64Strict, encodeBase64, encodeHex, encodeUtf8 } from './base64.ts'
 import { findCause } from './cause.ts'
 import { verifyWebhook } from './engine.ts'
 import type { Diagnostic, DiagnosticCode, LocalKey } from './types.ts'
@@ -51,6 +51,49 @@ async function signV1(
   const canonical = concatBytes([encodeUtf8(`${id}.${ts}.`), body])
   return `v1,${encodeBase64(await hmacSha256(keyBytes, canonical))}`
 }
+
+// The seed of an Ed25519 private key, and its public key.
+const ED25519_SEED = new Uint8Array(32).map((_, i) => i + 33)
+const ED25519_PUBLIC = '5/FioQvsVZr+oZXk3OhLaVaNXSywlj60RsBoXisX8vA='
+const KEY_PUBLIC: LocalKey = {
+  id: 'key-public',
+  status: 'active',
+  secret: `whpk_${ED25519_PUBLIC}`,
+}
+
+async function signEd25519(message: Uint8Array): Promise<Uint8Array> {
+  const pkcs8 = Buffer.concat([
+    Buffer.from('302e020100300506032b657004220420', 'hex'),
+    ED25519_SEED,
+  ])
+  const key = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', false, ['sign'])
+  return new Uint8Array(await crypto.subtle.sign('Ed25519', key, message.slice()))
+}
+
+/** Verifies `signature` as it arrived, with the fixed id and timestamp unless `patch` changes them. */
+function check(
+  signature: string,
+  rawBody: Uint8Array,
+  keys: LocalKey[],
+  { id = FIXED_ID, ts = FIXED_TS_STR } = {},
+) {
+  return verifyWebhook({
+    headers: [
+      ['webhook-id', id],
+      ['webhook-timestamp', ts],
+      ['webhook-signature', signature],
+    ],
+    rawBody,
+    keys,
+    receivedAtMs: FIXED_NOW_MS,
+  })
+}
+
+/** Both schemes, for the probes that do not depend on one. */
+const SIGNERS = [
+  { scheme: 'v1', key: KEY_ACTIVE, sign: (m: Uint8Array) => hmacSha256(BYTES_ACTIVE, m) },
+  { scheme: 'v1a', key: KEY_PUBLIC, sign: signEd25519 },
+]
 
 function codes(items: readonly { code: string }[]): string[] {
   return items.map((d) => d.code)
@@ -535,6 +578,233 @@ describe('Standard Webhooks pure verifier — deterministic 14-vector suite', ()
     })
     expect(noKeysRes.verdict).toBe('UNVERIFIED_NO_KEYS')
     expect(noKeysRes.hints).toHaveLength(0)
+  })
+})
+
+describe('asymmetric v1a signatures', () => {
+  const body = encodeUtf8('{"event":"asymmetric"}')
+  const canonical = concatBytes([encodeUtf8(`${FIXED_ID}.${FIXED_TS_STR}.`), body])
+
+  it('accepts a raw and a DER SPKI public key', async () => {
+    const signature = `v1a,${encodeBase64(await signEd25519(canonical))}`
+    const spki = concatBytes([
+      new Uint8Array(Buffer.from('302a300506032b6570032100', 'hex')),
+      decodeBase64Strict(ED25519_PUBLIC) ?? new Uint8Array(),
+    ])
+    for (const secret of [KEY_PUBLIC.secret, `whpk_${encodeBase64(spki)}`]) {
+      const result = await check(signature, body, [{ ...KEY_PUBLIC, secret }])
+      expect(result.verdict).toBe('VALID')
+      expect(result.rotationState).toBe('SINGLE_ACTIVE')
+      expect(result.keys).toEqual([
+        { id: 'key-public', status: 'active', valid: true, scheme: 'v1a', byteLength: 32 },
+      ])
+    }
+    const changed = await check(signature, encodeUtf8('{}'), [KEY_PUBLIC])
+    expect(codes(changed.diagnostics)).toEqual(['SIGNATURE_VERIFICATION_FAILED'])
+  })
+
+  it('checks each signature only with the keys of its scheme', async () => {
+    const v1 = await signV1(BYTES_ACTIVE, FIXED_ID, FIXED_TS_STR, body)
+    const v1a = `v1a,${encodeBase64(await signEd25519(canonical))}`
+    const result = await check(`${v1} ${v1a}`, body, [KEY_ACTIVE, KEY_RETIRING, KEY_PUBLIC])
+    expect(result.verdict).toBe('VALID')
+    expect(result.matrix.map((c) => [c.tokenVersion, c.keyId, c.matched])).toEqual([
+      ['v1', 'key-active', true],
+      ['v1', 'key-retiring', false],
+      ['v1a', 'key-public', true],
+    ])
+  })
+
+  it('says when no key has the scheme of the signature', async () => {
+    const v1a = `v1a,${encodeBase64(await signEd25519(canonical))}`
+    const noPublicKey = await check(v1a, body, [KEY_ACTIVE])
+    expect(noPublicKey.matrix).toEqual([])
+    expect(noPublicKey.diagnostics).toMatchObject([
+      {
+        code: 'SIGNATURE_VERIFICATION_FAILED',
+        message:
+          'No signature could be checked. A v1a signature needs a "whpk_" key, and there is no usable one.',
+      },
+    ])
+    const v1 = await signV1(BYTES_RETIRING, FIXED_ID, FIXED_TS_STR, body)
+    const noSecret = await check(v1, body, [KEY_PUBLIC])
+    expect(noSecret.diagnostics[0]?.message).toContain('A v1 signature needs a "whsec_" key')
+    const partly = await check(`${v1} ${v1a}`, body, [KEY_ACTIVE])
+    expect(partly.diagnostics[0]?.message).toMatch(
+      /^Checked 2 v1 and v1a signatures against 1 usable local key: no match\. A v1a signature needs/,
+    )
+  })
+
+  it('skips a key that is no Ed25519 public key, and does not repeat it', async () => {
+    const wrongPrefix = new Uint8Array(44).fill(0x30)
+    for (const material of ['', 'AAAA', 'not base64', encodeBase64(wrongPrefix)]) {
+      const result = await check('v1a,AAAA', body, [{ ...KEY_PUBLIC, secret: `whpk_${material}` }])
+      expect(codes(result.diagnostics)).toEqual([
+        'INVALID_LOCAL_KEY_FORMAT',
+        'NO_USABLE_LOCAL_KEYS',
+      ])
+      if (material) expect(JSON.stringify(result.diagnostics)).not.toContain(material)
+    }
+  })
+
+  it('refuses a v1a signature of the wrong length without an exception', async () => {
+    const result = await check('v1a,AAAA', body, [KEY_PUBLIC])
+    expect(result.matrix).toMatchObject([{ matched: false }])
+  })
+})
+
+describe('signature header and timestamp', () => {
+  const body = encodeUtf8('{}')
+
+  it('needs a v1 or v1a signature, and calls a token without a version an error', async () => {
+    const unsupported = await check('v2a,AAAA', body, [KEY_ACTIVE])
+    expect(unsupported.diagnostics).toMatchObject([
+      { code: 'UNKNOWN_SIGNATURE_VERSION', severity: 'WARN' },
+      { code: 'NO_V1_SIGNATURE_FOUND', severity: 'ERROR' },
+    ])
+    const malformed = await check('sha256,AAAA', body, [KEY_ACTIVE])
+    expect(malformed.diagnostics[0]).toMatchObject({
+      code: 'MALFORMED_SIGNATURE_TOKEN',
+      severity: 'ERROR',
+    })
+    const good = await signV1(BYTES_ACTIVE, FIXED_ID, FIXED_TS_STR, body)
+    const both = await check(`sha256,AAAA ${good}`, body, [KEY_ACTIVE])
+    expect(both.verdict).toBe('VALID_WITH_WARNINGS')
+  })
+
+  it('recognizes a repeated timestamp that the runtime joined', async () => {
+    const form = async (ts: string) =>
+      (await check('v1,AAAA', body, [KEY_ACTIVE], { ts })).diagnostics.find(
+        (d) => d.code === 'INVALID_TIMESTAMP_FORMAT',
+      )?.details?.['form']
+    expect(await form('1700000000, 1700000000')).toBe('comma_separated_duplicates')
+    expect(await form('1700000000, 1700000001, 1700000002')).toBe('comma_separated_duplicates')
+    expect(await form('1700000000,')).toBe('non_numeric')
+    expect(await form('1700000000, soon')).toBe('non_numeric')
+  })
+})
+
+describe.each(SIGNERS)('proven sender bugs with a $scheme key', ({ scheme, key, sign }) => {
+  const pretty = encodeUtf8('{ "amount": 42 }')
+  const signText = (prefix: string, body = pretty) => sign(concatBytes([encodeUtf8(prefix), body]))
+  const canonicalPrefix = `${FIXED_ID}.${FIXED_TS_STR}.`
+  const hint = async (
+    code: DiagnosticCode,
+    signature: string,
+    body = pretty,
+    patch: { id?: string; ts?: string } = {},
+  ) => {
+    const result = await check(signature, body, [key], patch)
+    expect(result.verdict).toBe('INVALID')
+    return result.hints.find((h) => h.code === code)?.details
+  }
+
+  it('keeps every earlier probe working', async () => {
+    const compact = encodeBase64(await signText(canonicalPrefix, encodeUtf8('{"amount":42}')))
+    expect(await hint('BODY_RESERIALIZED_HINT', `${scheme},${compact}`)).toBeDefined()
+    const good = await signText(canonicalPrefix)
+    const hex = `${scheme},${encodeHex(good)}`
+    expect(await hint('SIGNATURE_HEX_ENCODING_HINT', hex)).toMatchObject({ exactMatch: true })
+    expect(await hint('SIGNATURE_HEX_ENCODING_HINT', hex, encodeUtf8('x'))).toEqual({
+      exactMatch: false,
+    })
+    const bodyOnly = `${scheme},${encodeBase64(await sign(pretty))}`
+    expect(await hint('SIGNED_WITHOUT_METADATA_HINT', bodyOnly)).toBeDefined()
+    const token = `${scheme},${encodeBase64(good)}`
+    expect(
+      await hint('SIGNATURE_COMMA_DELIMITED_SUSPECTED', `v1,${encodeBase64(pretty)},${token}`),
+    ).toEqual({ recoveredWithSpaceSplit: true })
+    const svix = await verifyWebhook({
+      headers: [
+        ['svix-id', FIXED_ID],
+        ['svix-timestamp', FIXED_TS_STR],
+        ['svix-signature', token],
+      ],
+      rawBody: pretty,
+      keys: [key],
+      receivedAtMs: FIXED_NOW_MS,
+    })
+    expect(svix.hints[0]?.details).toMatchObject({ validUnderSvix: true })
+  })
+
+  it('SIGNATURE_BASE64URL_OR_UNPADDED_HINT', async () => {
+    const code = 'SIGNATURE_BASE64URL_OR_UNPADDED_HINT'
+    // An id whose signature has a character that differs between the two alphabets.
+    let id = ''
+    let good = ''
+    for (let i = 0; !/[+/]/.test(good); i += 1) {
+      id = `msg_${i}`
+      good = encodeBase64(await signText(`${id}.${FIXED_TS_STR}.`))
+    }
+    const urlSafe = good.replaceAll('+', '-').replaceAll('/', '_')
+    const strip = (text: string) => text.replace(/=+$/, '')
+    for (const [value, details] of [
+      [urlSafe, { urlSafe: true, unpadded: false }],
+      [strip(good), { urlSafe: false, unpadded: true }],
+      [strip(urlSafe), { urlSafe: true, unpadded: true }],
+    ] as const) {
+      const token = `${scheme},${value}`
+      expect(await hint(code, token, pretty, { id })).toEqual({ keyId: key.id, ...details })
+      expect(await hint(code, token, encodeUtf8('changed'), { id })).toBeUndefined()
+    }
+  })
+
+  it('SIGNATURE_WRONG_PREFIX_HINT', async () => {
+    const code = 'SIGNATURE_WRONG_PREFIX_HINT'
+    const good = encodeBase64(await signText(canonicalPrefix))
+    for (const [signature, form] of [
+      [`${scheme}=${good}`, 'equals_separator'],
+      [good, 'missing_prefix'],
+    ] as const) {
+      const result = await check(signature, pretty, [key])
+      expect(findCause(result)).toMatchObject({ code, details: { keyId: key.id, form } })
+      expect(findCause(result)?.message).toContain(`requires "${scheme},<base64>"`)
+      expect(await hint(code, signature, encodeUtf8('changed'))).toBeUndefined()
+    }
+  })
+
+  it('SIGNED_CONTENT_FORMAT_HINT', async () => {
+    const code = 'SIGNED_CONTENT_FORMAT_HINT'
+    for (const [prefix, format] of [
+      [`${FIXED_TS_STR}.`, '<webhook-timestamp>.<raw-body>'],
+      [`${FIXED_ID}.${FIXED_TS_STR}`, '<webhook-id>.<webhook-timestamp><raw-body>'],
+      [`${FIXED_TS_STR}.${FIXED_ID}.`, '<webhook-timestamp>.<webhook-id>.<raw-body>'],
+    ] as const) {
+      const signature = `${scheme},${encodeBase64(await signText(prefix))}`
+      expect(await hint(code, signature)).toEqual({ keyId: key.id, format })
+      expect(await hint(code, signature, encodeUtf8('changed'))).toBeUndefined()
+    }
+    // Signed seconds, but sent milliseconds.
+    const signature = `${scheme},${encodeBase64(await signText(canonicalPrefix))}`
+    expect(await hint(code, signature, pretty, { ts: `${FIXED_TS_STR}123` })).toMatchObject({
+      format: '<webhook-id>.<webhook-timestamp in seconds>.<raw-body>',
+    })
+  })
+
+  it('BODY_WHITESPACE_MISMATCH_HINT', async () => {
+    const code = 'BODY_WHITESPACE_MISMATCH_HINT'
+    for (const [signed, sent, change] of [
+      ['a b', 'a b\n', 'trailing_newline_stripped'],
+      ['a b', 'a b\r\n', 'trailing_newline_stripped'],
+      ['a b\n', 'a b', 'trailing_lf_added'],
+      ['a b\r\n', 'a b', 'trailing_crlf_added'],
+      ['a\nb\n', 'a\r\nb\r\n', 'crlf_to_lf'],
+      ['a\r\nb\r\n', 'a\nb\r\n', 'lf_to_crlf'],
+      ['a b', '\ufeffa b', 'bom_stripped'],
+    ] as const) {
+      const signature = `${scheme},${encodeBase64(await signText(canonicalPrefix, encodeUtf8(signed)))}`
+      expect(await hint(code, signature, encodeUtf8(sent)), change).toEqual({
+        keyId: key.id,
+        change,
+      })
+      expect(await hint(code, signature, encodeUtf8('a  b'))).toBeUndefined()
+    }
+    // The compact form of a JSON body explains more than its missing line break.
+    const compact = encodeUtf8('{"amount":42}')
+    const signature = `${scheme},${encodeBase64(await signText(canonicalPrefix, compact))}`
+    const withNewline = concatBytes([compact, encodeUtf8('\n')])
+    expect(await hint('BODY_RESERIALIZED_HINT', signature, withNewline)).toBeDefined()
+    expect(await hint(code, signature, withNewline)).toBeUndefined()
   })
 })
 

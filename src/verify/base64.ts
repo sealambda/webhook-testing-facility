@@ -103,6 +103,34 @@ export function decodeBase64Strict(input: string): Uint8Array | null {
   return output
 }
 
+/**
+ * Decodes Base64 that is URL-safe (`-` and `_`), lacks its `=` padding, or both, and says which of
+ * the two it found.
+ */
+export function decodeBase64Lenient(
+  input: string,
+): { bytes: Uint8Array; urlSafe: boolean; unpadded: boolean } | null {
+  const data = input.replace(/={1,2}$/, '')
+  if (data.length % 4 === 1) return null
+  const padded = data.padEnd(Math.ceil(data.length / 4) * 4, '=')
+  if (input.length > padded.length) return null
+  const bytes = decodeBase64Strict(padded.replaceAll('-', '+').replaceAll('_', '/'))
+  return bytes && { bytes, urlSafe: /[-_]/.test(data), unpadded: input.length < padded.length }
+}
+
+/** Strictly decodes Base64url without padding (RFC 7515), the form of every part of a JWT. */
+export function decodeBase64Url(input: string): Uint8Array | null {
+  return /[+/=]/.test(input) ? null : (decodeBase64Lenient(input)?.bytes ?? null)
+}
+
+/** Decodes pairs of hexadecimal digits in any case, without a prefix or separators. */
+export function decodeHexStrict(input: string): Uint8Array | null {
+  if (input.length % 2 !== 0 || /[^0-9a-fA-F]/.test(input)) return null
+  return new Uint8Array(input.length / 2).map((_, i) =>
+    Number.parseInt(input.slice(i * 2, i * 2 + 2), 16),
+  )
+}
+
 export function encodeHex(bytes: Uint8Array): string {
   const chars = new Array<string>(bytes.length * 2)
   for (let i = 0; i < bytes.length; i += 1) {

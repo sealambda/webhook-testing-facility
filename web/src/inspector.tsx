@@ -5,10 +5,10 @@ import {
   IconRefresh,
   IconX,
 } from '@tabler/icons-react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { cn } from 'cn'
-import { type ReactNode, type SubmitEvent, useEffect, useRef, useState } from 'react'
+import { type ReactNode, type SubmitEvent, useCallback, useEffect, useRef, useState } from 'react'
 import {
   ALLOWED_CHAOS_STATUSES,
   type AllowedChaosStatus,
@@ -52,10 +52,13 @@ import { NativeSelect, NativeSelectOption } from './components/ui/native-select.
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from './components/ui/popover.tsx'
 import { ConfirmDialog } from './confirm-dialog.tsx'
 import { EventDetailPane } from './event-detail.tsx'
+import { buildFeedItems } from './feed.ts'
 import { buildStarterCurl, formatIsoTime, formatRelativeTime, ingestEndpointUrl } from './format.ts'
 import {
   authQuery,
   configQuery,
+  eventDetailQuery,
+  eventsKey,
   eventsQuery,
   facilitiesQuery,
   facilityKey,
@@ -103,11 +106,14 @@ export function InspectorPage() {
       </>
     )
   }
-  if (disconnected || !auth.data?.authorized) return <Login key={bin} bin={bin} />
+  if (disconnected || !auth.data?.authorized) {
+    return <Login key={bin} bin={bin} initialError={disconnected ? null : auth.error} />
+  }
   return <Facility key={bin} bin={bin} token={token} />
 }
 
-function Login({ bin }: { bin: string }) {
+/** `initialError` says why the stored credentials could not be checked. */
+function Login({ bin, initialError }: { bin: string; initialError: Error | null }) {
   const [{ token }, patchState] = useAppState()
   const queryClient = useQueryClient()
   const setSearch = useSetSearch()
@@ -188,7 +194,7 @@ function Login({ bin }: { bin: string }) {
                 <code className="font-mono text-foreground">FACILITIES_JSON</code> if this bin has
                 its own. No event is lost.
               </p>
-              <ErrorBanner error={login.error} />
+              <ErrorBanner error={login.isIdle ? initialError : login.error} />
               {login.isPending && <StatusBanner>Checking credentials…</StatusBanner>}
               <Button type="submit" size="lg">
                 Connect
@@ -228,11 +234,20 @@ function Facility({ bin, token }: { bin: string; token: string }) {
 
   const searchInputRef = useRef<HTMLInputElement>(null)
 
-  const events = useQuery(
+  const events = useInfiniteQuery(
     eventsQuery(bin, token, { sigStatus: verdict, webhookIdContains: webhook_id }),
   )
   const config = useQuery(configQuery(bin, token))
-  const facilities = useQuery(facilitiesQuery(bin, token))
+  const facilities = useQuery(facilitiesQuery(token))
+
+  const refreshAll = useCallback(
+    () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: facilityKey(bin) }),
+        queryClient.invalidateQueries({ queryKey: facilitiesQuery(token).queryKey }),
+      ]),
+    [queryClient, bin, token],
+  )
 
   const applyChaos = useMutation({
     mutationFn: (patch: Parameters<typeof patchConfig>[2]) => patchConfig(bin, token, patch),
@@ -260,13 +275,14 @@ function Facility({ bin, token }: { bin: string; token: string }) {
       await setSearch({ bin: undefined, event: undefined })
       queryClient.removeQueries({ queryKey: facilityKey(bin) })
       queryClient.removeQueries({ queryKey: ['latest-seq', bin] })
+      await queryClient.invalidateQueries({ queryKey: facilitiesQuery(token).queryKey })
     },
   })
 
   const sendTest = useMutation({
     mutationFn: () => sendTestWebhook(bin, token),
     onSuccess: async (sent) => {
-      await queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
+      await refreshAll()
       await setSearch({ event: sent.event_id })
     },
   })
@@ -291,14 +307,31 @@ function Facility({ bin, token }: { bin: string; token: string }) {
     enabled: autoRefresh && shownSeq !== undefined,
     refetchInterval: AUTO_REFRESH_MS,
   })
-  // Not "greater than", because the number falls when somebody clears the events.
-  const outdated = latest.data !== undefined && latest.data !== shownSeq
+  const latestSeq = latest.data
   // biome-ignore lint/correctness/useExhaustiveDependencies: the time makes every poll retry a failed reload
   useEffect(() => {
-    if (!outdated) return
+    if (latestSeq === undefined || shownSeq === undefined || latestSeq === shownSeq) return
     // Let a slow reload finish. Every poll would cancel it, and it would never arrive.
-    void queryClient.invalidateQueries({ queryKey: facilityKey(bin) }, { cancelRefetch: false })
-  }, [outdated, latest.dataUpdatedAt, queryClient, bin])
+    const options = { cancelRefetch: false }
+    void queryClient.invalidateQueries({ queryKey: eventsKey(bin) }, options)
+    // The number falls when somebody clears the events, so the open event can be gone too.
+    if (latestSeq < shownSeq) {
+      void queryClient.invalidateQueries({ queryKey: [...facilityKey(bin), 'event'] }, options)
+    }
+  }, [latestSeq, shownSeq, latest.dataUpdatedAt, queryClient, bin])
+
+  // A stored event never changes, but a retry adds an attempt to its chain. The body can have
+  // several MiB, so nothing else reloads the open event.
+  const selectedAttempts = events.data?.events.find((ev) => ev.event_id === event)?.retry
+    ?.total_attempts
+  useEffect(() => {
+    if (event === undefined || selectedAttempts === undefined) return
+    const { queryKey } = eventDetailQuery(bin, token, event)
+    const shown = queryClient.getQueryData(queryKey)
+    if (shown && shown.retry_chain?.total_attempts !== selectedAttempts) {
+      void queryClient.invalidateQueries({ queryKey })
+    }
+  }, [selectedAttempts, event, queryClient, bin, token])
 
   // Debounced live webhook-id filter while typing.
   useEffect(() => {
@@ -344,11 +377,11 @@ function Facility({ bin, token }: { bin: string; token: string }) {
         return
       }
       if (ev.key === 'r') {
-        void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
+        void refreshAll()
         return
       }
       if (ev.key === 'j' || ev.key === 'k' || ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-        const list = events.data?.events ?? []
+        const list = buildFeedItems(events.data?.events ?? [], groupByRetry).flat()
         if (list.length === 0) return
         ev.preventDefault()
         const down = ev.key === 'j' || ev.key === 'ArrowDown'
@@ -367,7 +400,7 @@ function Facility({ bin, token }: { bin: string; token: string }) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [bin, event, events.data, navigate, queryClient])
+  }, [event, events.data, groupByRetry, navigate, refreshAll])
 
   const cfg = config.data
   const chaosActive = cfg !== undefined && (cfg.chaos_status >= 400 || cfg.response_delay_ms > 0)
@@ -607,6 +640,9 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                   className="font-mono"
                   value={webhookIdInput ?? webhook_id ?? ''}
                   onChange={(ev) => setWebhookIdInput(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === 'Escape') ev.currentTarget.blur()
+                  }}
                 />
                 {(webhookIdInput ?? webhook_id) && (
                   <InputGroupAddon align="inline-end">
@@ -668,7 +704,7 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                 size="icon-sm"
                 aria-label="Refresh"
                 title="Refresh (r)"
-                onClick={() => void queryClient.invalidateQueries({ queryKey: facilityKey(bin) })}
+                onClick={() => void refreshAll()}
               >
                 <IconRefresh className={cn(events.isFetching && 'animate-spin')} />
               </Button>
@@ -708,7 +744,7 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                   cfg && (
                     <>
                       <StarterUrl bin={bin} token={token} config={cfg} />
-                      {cfg.configured_keys.length > 0 ? (
+                      {cfg.configured_keys.some((key) => key.scheme === 'v1') ? (
                         <Button
                           size="sm"
                           className="self-start"
@@ -719,7 +755,8 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                         </Button>
                       ) : (
                         <EmptyDescription>
-                          To send a signed test webhook from here, add a signing key under Details.
+                          To send a signed test webhook from here, add a whsec_ signing key under
+                          Details.
                         </EmptyDescription>
                       )}
                     </>
@@ -727,11 +764,23 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                 }
               />
             )}
+            {events.hasNextPage && (
+              <div className="flex justify-center border-t border-border/60 p-3">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={events.isFetchingNextPage}
+                  onClick={() => void events.fetchNextPage()}
+                >
+                  {events.isFetchingNextPage ? 'Loading…' : 'Load older events'}
+                </Button>
+              </div>
+            )}
           </div>
 
           {events.data && events.data.events.length > 0 && (
             <div className="shrink-0 border-t bg-card/40 px-3 py-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-              {`${events.data.events.length}${events.data.events.length >= 100 ? ' (latest 100)' : ''} events · seq #${events.data.latest_seq}`}
+              {`${events.data.has_more ? 'Latest ' : ''}${events.data.events.length} events · seq #${events.data.latest_seq}`}
             </div>
           )}
         </aside>
@@ -872,71 +921,28 @@ function EventFeed(props: {
     )
   }
 
-  if (!grouped) {
-    return (
-      <ul className="divide-y divide-border/60">
-        {list.events.map((ev) => (
-          <li key={ev.event_id}>{row(ev)}</li>
-        ))}
-      </ul>
-    )
-  }
-
-  // Group only webhook-ids with 2+ visible events; keep single events and null IDs in order.
-  const counts = new Map<string, number>()
-  const groupedEvents = new Map<string, EventSummary[]>()
-  for (const ev of list.events) {
-    if (ev.webhook_id === null) continue
-    counts.set(ev.webhook_id, (counts.get(ev.webhook_id) ?? 0) + 1)
-    const bucket = groupedEvents.get(ev.webhook_id) ?? []
-    bucket.push(ev)
-    groupedEvents.set(ev.webhook_id, bucket)
-  }
-
-  const emitted = new Set<string>()
-  const items: Array<
-    | { kind: 'single'; ev: EventSummary }
-    | { kind: 'group'; webhookId: string; events: EventSummary[] }
-  > = []
-
-  for (const ev of list.events) {
-    if (ev.webhook_id !== null && (counts.get(ev.webhook_id) ?? 0) > 1) {
-      if (emitted.has(ev.webhook_id)) continue
-      emitted.add(ev.webhook_id)
-      items.push({
-        kind: 'group',
-        webhookId: ev.webhook_id,
-        events: groupedEvents.get(ev.webhook_id) ?? [],
-      })
-    } else {
-      items.push({ kind: 'single', ev })
-    }
-  }
-
   return (
     <ul className="divide-y divide-border/60">
-      {items.map((item) => {
-        if (item.kind === 'single') {
-          return <li key={item.ev.event_id}>{row(item.ev)}</li>
-        }
-        const chain = list.retry_chains.find((entry) => entry.webhook_id === item.webhookId)
-        const total = chain?.total_attempts ?? item.events.length
+      {buildFeedItems(list.events, grouped).map((events) => {
+        const [first] = events
+        if (!first) return null
+        if (events.length === 1) return <li key={first.event_id}>{row(first)}</li>
+        const chain = list.retry_chains.find((entry) => entry.webhook_id === first.webhook_id)
+        const total = chain?.total_attempts ?? events.length
         const label =
-          total > item.events.length
-            ? `${item.events.length} of ${total} shown`
-            : `${item.events.length} attempts`
+          total > events.length ? `${events.length} of ${total} shown` : `${events.length} attempts`
         return (
-          <li key={`group:${item.webhookId}`} className="bg-card/20">
+          <li key={`group:${first.webhook_id}`} className="bg-card/20">
             <div className="flex items-center justify-between gap-2 border-b border-border/50 bg-background/70 px-3 py-1.5">
               <code className="truncate font-mono text-[11px] font-medium text-muted-foreground">
-                {item.webhookId}
+                {first.webhook_id}
               </code>
               <ToneBadge tone={chain?.has_stale_timestamp_reuse ? 'warn' : 'neutral'}>
                 {`${label}${chain?.has_stale_timestamp_reuse ? ' · stale ts' : ''}`}
               </ToneBadge>
             </div>
             <ul className="divide-y divide-border/40">
-              {item.events.map((ev) => (
+              {events.map((ev) => (
                 <li key={ev.event_id}>{row(ev)}</li>
               ))}
             </ul>

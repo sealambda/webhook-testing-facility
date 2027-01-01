@@ -164,9 +164,9 @@ describe('Webhook Testing Facility — Worker & SQLite FacilityDO integration', 
       configured_keys: { id: string; status: string }[]
     }
     expect(cfgJson.configured_keys).toEqual([
-      { id: 'primary', status: 'active' },
-      { id: 'previous', status: 'retiring' },
-      { id: 'next', status: 'staged' },
+      { id: 'primary', status: 'active', scheme: 'v1' },
+      { id: 'previous', status: 'retiring', scheme: 'v1' },
+      { id: 'next', status: 'staged', scheme: 'v1' },
     ])
   })
 
@@ -454,6 +454,35 @@ describe('Webhook Testing Facility — Worker & SQLite FacilityDO integration', 
 
     expect(list.events).toHaveLength(1)
     expect(list.events[0]?.event_id).toBe(freshRes.event_id)
+  })
+
+  it('creates the tables only in an object that stores events', async () => {
+    const tables = (name: string) =>
+      runInDurableObject(env.FACILITY_DO.getByName(name), (_instance, { storage: { sql } }) =>
+        sql
+          .exec("SELECT name FROM sqlite_master WHERE name IN ('events', 'facility_meta')")
+          .toArray()
+          .map((row) => row['name'])
+          .sort(),
+      )
+    const registry = env.FACILITY_DO.getByName(':registry')
+    await registry.registerBin('lazy-bin')
+    await registry.getBin('lazy-bin')
+    expect(await tables(':registry')).toEqual([])
+
+    const bin = env.FACILITY_DO.getByName('lazy-bin')
+    expect(await tables('lazy-bin')).toEqual([])
+    expect(await bin.getEvent('evt_missing', Date.now())).toBeNull()
+    expect(await tables('lazy-bin')).toEqual(['events', 'facility_meta'])
+
+    await bin.deleteBin()
+    expect(await tables('lazy-bin')).toEqual([])
+    // The object is still in memory, and every method must work again.
+    expect(await bin.clearEvents()).toEqual({ deleted: 0 })
+    await bin.deleteBin()
+    expect(await bin.reverifyEvents(0, [])).toMatchObject({ checked: 0 })
+    await bin.deleteBin()
+    expect((await bin.updateConfig({ max_events: 5 }, 'lazy-bin')).max_events).toBe(5)
   })
 
   it('serves static Inspector SPA from Worker Assets without interfering with /api or /in', async () => {

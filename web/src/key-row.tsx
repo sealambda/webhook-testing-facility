@@ -57,7 +57,7 @@ export function KeyRow(props: {
             type={revealed ? 'text' : 'password'}
             className="font-mono"
             aria-label="Signing secret"
-            placeholder="whsec_..."
+            placeholder="whsec_... or whpk_..."
             value={row.secret}
             onChange={(ev) => onChange({ secret: ev.target.value })}
           />

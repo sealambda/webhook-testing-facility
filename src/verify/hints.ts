@@ -1,12 +1,20 @@
 import {
   bytesEqualConstantTime,
   concatBytes,
+  decodeBase64Lenient,
   decodeBase64Strict,
+  decodeHexStrict,
   decodeUtf8,
-  encodeHex,
   encodeUtf8,
 } from './base64.ts'
-import type { Diagnostic, LocalKey, ParsedSignatureToken } from './types.ts'
+import { importVerifyKey, isKeyScheme, verifyWithKey } from './keys.ts'
+import type { Diagnostic, KeyScheme, LocalKey, ParsedSignatureToken } from './types.ts'
+
+export interface DecodedKey {
+  key: LocalKey
+  scheme: KeyScheme
+  cryptoKey: CryptoKey
+}
 
 export interface HintContext {
   headers: readonly [string, string][]
@@ -16,38 +24,124 @@ export interface HintContext {
   rawSignatureHeaders: readonly string[]
   tokens: readonly ParsedSignatureToken[]
   keys: readonly LocalKey[]
-  decodedKeys: readonly { key: LocalKey; bytes: Uint8Array }[]
+  decodedKeys: readonly DecodedKey[]
+  /** The timestamp in seconds, if the header has it in milliseconds. */
+  secondsFromMilliseconds: number | null
+}
+
+/** Signature bytes to test, from a token that the strict verifier may have refused. */
+interface Candidate {
+  scheme: KeyScheme
+  bytes: Uint8Array
 }
 
 const COMMA_DELIMITED_SIG_RE = /v\d+[a-z]*,[^,\s]+,v\d+[a-z]*,/
+const EQUALS_PREFIX_RE = /^(v1a?)=(.+)$/
+const HEX_SIGNATURES = {
+  v1: { digits: 64, name: 'HMAC-SHA256 digest' },
+  v1a: { digits: 128, name: 'Ed25519 signature' },
+} satisfies Record<KeyScheme, { digits: number; name: string }>
 
-export async function hmacSha256(keyBytes: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
-  const keyBuf = keyBytes.slice()
-  const msgBuf = message.slice()
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    keyBuf,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  )
-  const sig = await crypto.subtle.sign('HMAC', cryptoKey, msgBuf)
-  return new Uint8Array(sig)
-}
+const LF = 0x0a
+const CR = 0x0d
+const BOM = new Uint8Array([0xef, 0xbb, 0xbf])
 
-async function matchesAnyV1Base64Token(
-  digest: Uint8Array,
-  v1Tokens: readonly ParsedSignatureToken[],
-): Promise<ParsedSignatureToken | null> {
-  for (const token of v1Tokens) {
-    if (!token.validBase64) continue
-    const tokenBytes = decodeBase64Strict(token.value)
-    if (!tokenBytes) continue
-    if (bytesEqualConstantTime(digest, tokenBytes)) {
-      return token
+/** The first candidate that is a signature of `message`, with the ID of the key that matches. */
+async function findMatch<C extends Candidate>(
+  keys: readonly { key: Pick<LocalKey, 'id'>; scheme: KeyScheme; cryptoKey: CryptoKey }[],
+  candidates: readonly C[],
+  message: Uint8Array,
+): Promise<{ keyId: string; candidate: C } | null> {
+  if (candidates.length === 0) return null
+  const buffer = message.slice()
+  for (const { key, scheme, cryptoKey } of keys) {
+    for (const candidate of candidates) {
+      if (candidate.scheme !== scheme) continue
+      if (await verifyWithKey(scheme, cryptoKey, candidate.bytes, buffer)) {
+        return { keyId: key.id, candidate }
+      }
     }
   }
   return null
+}
+
+/** The well-formed `v1,<base64>` and `v1a,<base64>` signatures among `texts`. */
+function parseCandidates(texts: readonly string[]): Candidate[] {
+  return texts.flatMap((text) => {
+    const [scheme = '', value = ''] = text.split(/,(.*)/s)
+    const bytes = decodeBase64Strict(value)
+    return isKeyScheme(scheme) && bytes?.length ? [{ scheme, bytes }] : []
+  })
+}
+
+/** Signatures after `v1=` or `v1a=`, or without any version. */
+function parseWrongPrefix(raw: string): (Candidate & { form: string })[] {
+  const [, version = '', value = ''] = EQUALS_PREFIX_RE.exec(raw) ?? []
+  const bytes = decodeBase64Strict(value || raw)
+  if (!bytes) return []
+  if (isKeyScheme(version)) return [{ scheme: version, bytes, form: 'equals_separator' }]
+  const form = 'missing_prefix'
+  if (bytes.length === 32) return [{ scheme: 'v1', bytes, form }]
+  if (bytes.length === 64) return [{ scheme: 'v1a', bytes, form }]
+  return []
+}
+
+function lfToCrlf(bytes: Uint8Array): Uint8Array {
+  const out: Uint8Array[] = []
+  let start = 0
+  for (let i = bytes.indexOf(LF); i !== -1; i = bytes.indexOf(LF, i + 1)) {
+    if (bytes[i - 1] === CR) continue
+    out.push(bytes.subarray(start, i), new Uint8Array([CR]))
+    start = i
+  }
+  return concatBytes([...out, bytes.subarray(start)])
+}
+
+/**
+ * The body as it could have been before something changed its whitespace. A generator, because a
+ * body can have several MiB, and one copy at a time is enough.
+ */
+function* whitespaceVariants(
+  body: Uint8Array,
+): Generator<{ change: string; description: string; bytes: Uint8Array }> {
+  if (body.at(-1) === LF) {
+    yield {
+      change: 'trailing_newline_stripped',
+      description: 'the body without its trailing line break',
+      bytes: body.subarray(0, body.at(-2) === CR ? -2 : -1),
+    }
+  }
+  yield {
+    change: 'trailing_lf_added',
+    description: 'the body with one more "\\n" at the end',
+    bytes: concatBytes([body, new Uint8Array([LF])]),
+  }
+  yield {
+    change: 'trailing_crlf_added',
+    description: 'the body with one more "\\r\\n" at the end',
+    bytes: concatBytes([body, new Uint8Array([CR, LF])]),
+  }
+  if (body.includes(CR)) {
+    yield {
+      change: 'crlf_to_lf',
+      description: 'the body with "\\n" line breaks in place of "\\r\\n"',
+      bytes: body.filter((byte, i) => byte !== CR || body[i + 1] !== LF),
+    }
+  }
+  if (body.includes(LF)) {
+    yield {
+      change: 'lf_to_crlf',
+      description: 'the body with "\\r\\n" line breaks in place of "\\n"',
+      bytes: lfToCrlf(body),
+    }
+  }
+  if (bytesEqualConstantTime(body.subarray(0, BOM.length), BOM)) {
+    yield {
+      change: 'bom_stripped',
+      description: 'the body without its UTF-8 byte order mark',
+      bytes: body.subarray(BOM.length),
+    }
+  }
 }
 
 function buildCanonicalBytes(
@@ -58,6 +152,18 @@ function buildCanonicalBytes(
   return concatBytes([encodeUtf8(`${webhookId}.${webhookTimestamp}.`), rawBody])
 }
 
+/** The compact form of a JSON body, or null if the body is not JSON or already compact. */
+function reserializeJson(rawBody: Uint8Array): Uint8Array | null {
+  const decoded = decodeUtf8(rawBody)
+  if (!decoded.valid) return null
+  try {
+    const compact = encodeUtf8(JSON.stringify(JSON.parse(decoded.text)))
+    return bytesEqualConstantTime(compact, rawBody) ? null : compact
+  } catch {
+    return null
+  }
+}
+
 /**
  * Post-failure read-only heuristic probes.
  * Invoked ONLY when canonical verification produces INVALID.
@@ -65,220 +171,225 @@ function buildCanonicalBytes(
  */
 export async function runFailureHints(ctx: HintContext): Promise<Diagnostic[]> {
   const hints: Diagnostic[] = []
-  const v1Tokens = ctx.tokens.filter((t) => t.version === 'v1')
-  const { webhookId, webhookTimestamp } = ctx
+  const { webhookId, webhookTimestamp, rawBody, decodedKeys } = ctx
+  const candidates = parseCandidates(ctx.tokens.map((t) => t.raw))
   const canonicalize =
     webhookId !== null && webhookTimestamp !== null
       ? (body: Uint8Array) => buildCanonicalBytes(webhookId, webhookTimestamp, body)
       : null
-  const canonicalBytes = canonicalize?.(ctx.rawBody)
+  const canonicalBytes = canonicalize?.(rawBody)
 
   // 1. KEY_ENCODING_LITERAL_UTF8_HINT:
   // Sender forgot to strip `whsec_` or forgot to base64-decode the secret before HMAC.
-  if (canonicalBytes && v1Tokens.length > 0 && ctx.keys.length > 0) {
-    let matchedLiteral: { keyId: string; mode: 'unstripped_utf8' | 'stripped_utf8' } | null = null
-
-    for (const key of ctx.keys) {
-      if (key.secret.length === 0) continue
-
-      const unstrippedBytes = encodeUtf8(key.secret)
-      const unstrippedDigest = await hmacSha256(unstrippedBytes, canonicalBytes)
-      if (await matchesAnyV1Base64Token(unstrippedDigest, v1Tokens)) {
-        matchedLiteral = { keyId: key.id, mode: 'unstripped_utf8' }
-        break
+  if (canonicalBytes) {
+    const literalKeys = ctx.keys.flatMap(({ id, secret }) => {
+      if (secret.startsWith('whpk_')) return []
+      const texts = [{ id, mode: 'unstripped_utf8', text: secret }]
+      if (secret.startsWith('whsec_')) {
+        texts.push({ id, mode: 'stripped_utf8', text: secret.slice(6) })
       }
-
-      if (key.secret.startsWith('whsec_') && key.secret.length > 6) {
-        const strippedBytes = encodeUtf8(key.secret.slice(6))
-        const strippedDigest = await hmacSha256(strippedBytes, canonicalBytes)
-        if (await matchesAnyV1Base64Token(strippedDigest, v1Tokens)) {
-          matchedLiteral = { keyId: key.id, mode: 'stripped_utf8' }
-          break
-        }
-      }
-    }
-
-    if (matchedLiteral) {
+      return texts.filter(({ text }) => text.length > 0)
+    })
+    for (const { id, mode, text } of literalKeys) {
+      const cryptoKey = await importVerifyKey({ scheme: 'v1', bytes: encodeUtf8(text) })
+      const key = { key: { id }, scheme: 'v1' as const, cryptoKey }
+      if (!(await findMatch([key], candidates, canonicalBytes))) continue
       const modeLabel =
-        matchedLiteral.mode === 'unstripped_utf8'
+        mode === 'unstripped_utf8'
           ? 'the full literal "whsec_..." string as UTF-8'
           : 'the secret after stripping "whsec_" as UTF-8 without Base64-decoding'
       hints.push({
         code: 'KEY_ENCODING_LITERAL_UTF8_HINT',
         severity: 'HINT',
-        message: `Signature matches key "${matchedLiteral.keyId}" when using ${modeLabel}. Standard Webhooks requires stripping "whsec_" and Base64-decoding the remainder into raw key bytes.`,
-        details: { keyId: matchedLiteral.keyId, mode: matchedLiteral.mode },
+        message: `Signature matches key "${id}" when using ${modeLabel}. Standard Webhooks requires stripping "whsec_" and Base64-decoding the remainder into raw key bytes.`,
+        details: { keyId: id, mode },
       })
+      break
     }
   }
 
-  // 2. BODY_RESERIALIZED_HINT:
-  // Sender signed compact JSON.stringify(...) instead of the exact transmitted raw bytes.
-  if (canonicalize && v1Tokens.length > 0 && ctx.decodedKeys.length > 0) {
-    const decodedBody = decodeUtf8(ctx.rawBody)
-    if (decodedBody.valid) {
-      try {
-        const parsed: unknown = JSON.parse(decodedBody.text)
-        const compactBytes = encodeUtf8(JSON.stringify(parsed))
-        if (!bytesEqualConstantTime(compactBytes, ctx.rawBody)) {
-          const compactCanonical = canonicalize(compactBytes)
-          for (const dk of ctx.decodedKeys) {
-            const digest = await hmacSha256(dk.bytes, compactCanonical)
-            if (await matchesAnyV1Base64Token(digest, v1Tokens)) {
-              hints.push({
-                code: 'BODY_RESERIALIZED_HINT',
-                severity: 'HINT',
-                message: `Signature matches key "${dk.key.id}" over compact JSON re-serialization rather than the exact raw request bytes. Sign the exact byte buffer sent over the wire.`,
-                details: {
-                  keyId: dk.key.id,
-                  rawBytes: ctx.rawBody.length,
-                  compactBytes: compactBytes.length,
-                },
-              })
-              break
-            }
-          }
-        }
-      } catch {
-        // Non-JSON payload; ignore probe.
-      }
-    }
-  }
-
-  // 3. SIGNATURE_HEX_ENCODING_HINT:
-  // Sender emitted a 64-char hex HMAC-SHA256 digest instead of standard Base64.
-  if (canonicalBytes && v1Tokens.length > 0 && ctx.decodedKeys.length > 0) {
-    const hexCandidates = v1Tokens.filter((t) => /^[0-9a-fA-F]{64}$/.test(t.value))
-    if (hexCandidates.length > 0) {
-      let matchedKeyId: string | null = null
-      for (const dk of ctx.decodedKeys) {
-        const expectedHex = encodeHex(await hmacSha256(dk.bytes, canonicalBytes))
-        if (hexCandidates.some((t) => t.value.toLowerCase() === expectedHex)) {
-          matchedKeyId = dk.key.id
-          break
-        }
-      }
-      if (matchedKeyId) {
+  if (canonicalize && candidates.length > 0 && decodedKeys.length > 0) {
+    // 2. BODY_RESERIALIZED_HINT:
+    // Sender signed compact JSON.stringify(...) instead of the exact transmitted raw bytes.
+    const compactBytes = reserializeJson(rawBody)
+    const reserialized =
+      compactBytes && (await findMatch(decodedKeys, candidates, canonicalize(compactBytes)))
+    if (reserialized) {
+      hints.push({
+        code: 'BODY_RESERIALIZED_HINT',
+        severity: 'HINT',
+        message: `Signature matches key "${reserialized.keyId}" over compact JSON re-serialization rather than the exact raw request bytes. Sign the exact byte buffer sent over the wire.`,
+        details: {
+          keyId: reserialized.keyId,
+          rawBytes: rawBody.length,
+          compactBytes: compactBytes.length,
+        },
+      })
+    } else {
+      // 3. BODY_WHITESPACE_MISMATCH_HINT:
+      // Line breaks or a byte order mark changed between signing and sending.
+      for (const { change, description, bytes } of whitespaceVariants(rawBody)) {
+        const match = await findMatch(decodedKeys, candidates, canonicalize(bytes))
+        if (!match) continue
         hints.push({
-          code: 'SIGNATURE_HEX_ENCODING_HINT',
+          code: 'BODY_WHITESPACE_MISMATCH_HINT',
           severity: 'HINT',
-          message: `Signature matches key "${matchedKeyId}" as a 64-character hex-encoded HMAC-SHA256 digest. Standard Webhooks requires Base64 encoding.`,
-          details: { keyId: matchedKeyId, exactMatch: true },
-        })
-      } else {
-        hints.push({
-          code: 'SIGNATURE_HEX_ENCODING_HINT',
-          severity: 'HINT',
-          message:
-            'A v1 signature value is 64 hexadecimal characters. Standard Webhooks requires Base64-encoded HMAC-SHA256 digests.',
-          details: { exactMatch: false },
-        })
-      }
-    }
-  }
-
-  // 4. SIGNED_WITHOUT_METADATA_HINT:
-  // Sender computed HMAC-SHA256 over the raw body only, omitting `${id}.${timestamp}.`.
-  if (v1Tokens.length > 0 && ctx.decodedKeys.length > 0) {
-    for (const dk of ctx.decodedKeys) {
-      const digest = await hmacSha256(dk.bytes, ctx.rawBody)
-      if (await matchesAnyV1Base64Token(digest, v1Tokens)) {
-        hints.push({
-          code: 'SIGNED_WITHOUT_METADATA_HINT',
-          severity: 'HINT',
-          message: `Signature matches key "${dk.key.id}" when signing the raw body alone. Standard Webhooks requires signing "<webhook-id>.<webhook-timestamp>.<raw-body>".`,
-          details: { keyId: dk.key.id },
+          message: `Signature matches key "${match.keyId}" over ${description}. Sign the exact byte buffer sent over the wire.`,
+          details: { keyId: match.keyId, change },
         })
         break
       }
     }
   }
 
-  // 5. SIGNATURE_COMMA_DELIMITED_SUSPECTED:
+  // 4. SIGNATURE_HEX_ENCODING_HINT:
+  // Sender emitted the signature as hex instead of standard Base64.
+  if (canonicalBytes && decodedKeys.length > 0) {
+    const hexCandidates = ctx.tokens.flatMap(({ version, value }) => {
+      if (!isKeyScheme(version) || value.length !== HEX_SIGNATURES[version].digits) return []
+      const bytes = decodeHexStrict(value)
+      return bytes ? [{ scheme: version, bytes }] : []
+    })
+    const [first] = hexCandidates
+    if (first) {
+      const match = await findMatch(decodedKeys, hexCandidates, canonicalBytes)
+      const scheme = match?.candidate.scheme ?? first.scheme
+      const { digits, name } = HEX_SIGNATURES[scheme]
+      hints.push({
+        code: 'SIGNATURE_HEX_ENCODING_HINT',
+        severity: 'HINT',
+        message: match
+          ? `Signature matches key "${match.keyId}" as a ${digits}-character hex-encoded ${name}. Standard Webhooks requires Base64 encoding.`
+          : `A ${scheme} signature value is ${digits} hexadecimal characters. Standard Webhooks requires a Base64-encoded ${name}.`,
+        details: match ? { keyId: match.keyId, exactMatch: true } : { exactMatch: false },
+      })
+    }
+  }
+
+  // 5. SIGNATURE_BASE64URL_OR_UNPADDED_HINT:
+  // Sender used the URL-safe alphabet or left out the `=` padding.
+  if (canonicalBytes) {
+    const lenient = ctx.tokens.flatMap(({ version, value, validBase64 }) => {
+      const decoded = isKeyScheme(version) && !validBase64 ? decodeBase64Lenient(value) : null
+      return decoded ? [{ scheme: version as KeyScheme, ...decoded }] : []
+    })
+    const match = await findMatch(decodedKeys, lenient, canonicalBytes)
+    if (match) {
+      const { urlSafe, unpadded } = match.candidate
+      const problem = [urlSafe && 'the URL-safe alphabet', unpadded && 'no "=" padding']
+        .filter(Boolean)
+        .join(' and ')
+      hints.push({
+        code: 'SIGNATURE_BASE64URL_OR_UNPADDED_HINT',
+        severity: 'HINT',
+        message: `Signature matches key "${match.keyId}", but its Base64 has ${problem}. Standard Webhooks requires standard Base64 ("+" and "/") with padding.`,
+        details: { keyId: match.keyId, urlSafe, unpadded },
+      })
+    }
+  }
+
+  // 6. SIGNATURE_WRONG_PREFIX_HINT:
+  // Sender wrote `v1=<base64>`, or sent the signature without its version.
+  if (canonicalBytes) {
+    const wrongPrefix = ctx.tokens.flatMap(({ raw }) => parseWrongPrefix(raw))
+    const match = await findMatch(decodedKeys, wrongPrefix, canonicalBytes)
+    if (match) {
+      const { scheme, form } = match.candidate
+      const problem =
+        form === 'equals_separator' ? `it follows "${scheme}=" and not` : 'it does not follow'
+      hints.push({
+        code: 'SIGNATURE_WRONG_PREFIX_HINT',
+        severity: 'HINT',
+        message: `Signature matches key "${match.keyId}", but ${problem} "${scheme},". Standard Webhooks requires "${scheme},<base64>".`,
+        details: { keyId: match.keyId, form },
+      })
+    }
+  }
+
+  // 7. SIGNED_WITHOUT_METADATA_HINT:
+  // Sender signed the raw body only, omitting `${id}.${timestamp}.`.
+  const bodyOnly = await findMatch(decodedKeys, candidates, rawBody)
+  if (bodyOnly) {
+    hints.push({
+      code: 'SIGNED_WITHOUT_METADATA_HINT',
+      severity: 'HINT',
+      message: `Signature matches key "${bodyOnly.keyId}" when signing the raw body alone. Standard Webhooks requires signing "<webhook-id>.<webhook-timestamp>.<raw-body>".`,
+      details: { keyId: bodyOnly.keyId },
+    })
+  }
+
+  // 8. SIGNED_CONTENT_FORMAT_HINT:
+  // Sender joined the three parts in another way, or signed seconds and sent milliseconds.
+  if (webhookId !== null && webhookTimestamp !== null) {
+    const formats: [prefix: string, format: string][] = [
+      [`${webhookTimestamp}.`, '<webhook-timestamp>.<raw-body>'],
+      [`${webhookId}.${webhookTimestamp}`, '<webhook-id>.<webhook-timestamp><raw-body>'],
+      [`${webhookTimestamp}.${webhookId}.`, '<webhook-timestamp>.<webhook-id>.<raw-body>'],
+    ]
+    if (ctx.secondsFromMilliseconds !== null) {
+      formats.push([
+        `${webhookId}.${ctx.secondsFromMilliseconds}.`,
+        '<webhook-id>.<webhook-timestamp in seconds>.<raw-body>',
+      ])
+    }
+    for (const [prefix, format] of formats) {
+      const content = concatBytes([encodeUtf8(prefix), rawBody])
+      const match = await findMatch(decodedKeys, candidates, content)
+      if (!match) continue
+      hints.push({
+        code: 'SIGNED_CONTENT_FORMAT_HINT',
+        severity: 'HINT',
+        message: `Signature matches key "${match.keyId}" over "${format}". Standard Webhooks requires signing "<webhook-id>.<webhook-timestamp>.<raw-body>", with the same timestamp as in the header.`,
+        details: { keyId: match.keyId, format },
+      })
+      break
+    }
+  }
+
+  // 9. SIGNATURE_COMMA_DELIMITED_SUSPECTED:
   // Sender separated multiple signature tokens with commas instead of spaces.
   const commaHeader = ctx.rawSignatureHeaders.find((h) => COMMA_DELIMITED_SIG_RE.test(h))
   if (commaHeader !== undefined) {
-    let recoveredWithSpaceSplit = false
-    if (canonicalBytes && ctx.decodedKeys.length > 0) {
-      const candidateParts = commaHeader
-        .split(/,(?=v\d+[a-z]*,)/)
-        .map((p) => p.trim())
-        .filter((p) => p.startsWith('v1,'))
-        .map((p) => decodeBase64Strict(p.slice(3)))
-        .filter((b): b is Uint8Array => b !== null)
-
-      outer: for (const dk of ctx.decodedKeys) {
-        const digest = await hmacSha256(dk.bytes, canonicalBytes)
-        for (const candidate of candidateParts) {
-          if (bytesEqualConstantTime(digest, candidate)) {
-            recoveredWithSpaceSplit = true
-            break outer
-          }
-        }
-      }
-    }
+    const parts = commaHeader.split(/,(?=v\d+[a-z]*,)/).map((p) => p.trim())
+    const recoveredWithSpaceSplit =
+      canonicalBytes !== undefined &&
+      (await findMatch(decodedKeys, parseCandidates(parts), canonicalBytes)) !== null
     hints.push({
       code: 'SIGNATURE_COMMA_DELIMITED_SUSPECTED',
       severity: 'HINT',
       message: recoveredWithSpaceSplit
-        ? 'Multiple signature tokens appear comma-delimited instead of space-delimited, and splitting on ",v1," recovers a valid signature. Separate tokens with a single ASCII space.'
+        ? 'Multiple signature tokens appear comma-delimited instead of space-delimited, and splitting before each version recovers a valid signature. Separate tokens with a single ASCII space.'
         : 'Multiple signature tokens appear comma-delimited instead of space-delimited. Standard Webhooks separates multiple signatures with spaces.',
       details: { recoveredWithSpaceSplit },
     })
   }
 
-  // 6. LEGACY_SVIX_HEADERS_DETECTED:
+  // 10. LEGACY_SVIX_HEADERS_DETECTED:
   // Sender sent legacy `svix-id` / `svix-timestamp` / `svix-signature` headers.
-  const svixIds: string[] = []
-  const svixTimestamps: string[] = []
-  const svixSignatures: string[] = []
-  const presentSvixHeaders: string[] = []
-
-  for (const [name, value] of ctx.headers) {
-    const lower = name.toLowerCase()
-    if (lower === 'svix-id') {
-      svixIds.push(value)
-      if (!presentSvixHeaders.includes('svix-id')) presentSvixHeaders.push('svix-id')
-    } else if (lower === 'svix-timestamp') {
-      svixTimestamps.push(value)
-      if (!presentSvixHeaders.includes('svix-timestamp')) presentSvixHeaders.push('svix-timestamp')
-    } else if (lower === 'svix-signature') {
-      svixSignatures.push(value)
-      if (!presentSvixHeaders.includes('svix-signature')) presentSvixHeaders.push('svix-signature')
-    }
-  }
+  const svixValues = (target: string) =>
+    ctx.headers.filter(([name]) => name.toLowerCase() === target).map(([, value]) => value)
+  const svixIds = svixValues('svix-id')
+  const svixTimestamps = svixValues('svix-timestamp')
+  const svixSignatures = svixValues('svix-signature')
+  const presentSvixHeaders = [
+    svixIds.length > 0 && 'svix-id',
+    svixTimestamps.length > 0 && 'svix-timestamp',
+    svixSignatures.length > 0 && 'svix-signature',
+  ].filter((name) => name !== false)
 
   if (presentSvixHeaders.length > 0) {
-    let validUnderSvix = false
     const [svixId] = svixIds
     const [svixTimestamp] = svixTimestamps
-    if (
+    const validUnderSvix =
       svixId !== undefined &&
       svixTimestamp !== undefined &&
       svixIds.length === 1 &&
       svixTimestamps.length === 1 &&
-      svixSignatures.length >= 1 &&
-      ctx.decodedKeys.length > 0
-    ) {
-      const svixCanonical = buildCanonicalBytes(svixId, svixTimestamp, ctx.rawBody)
-      const svixV1Bytes = svixSignatures
-        .join(' ')
-        .trim()
-        .split(/\s+/)
-        .filter((t) => t.startsWith('v1,'))
-        .map((t) => decodeBase64Strict(t.slice(3)))
-        .filter((b): b is Uint8Array => b !== null)
-
-      svixLoop: for (const dk of ctx.decodedKeys) {
-        const digest = await hmacSha256(dk.bytes, svixCanonical)
-        for (const sigBytes of svixV1Bytes) {
-          if (bytesEqualConstantTime(digest, sigBytes)) {
-            validUnderSvix = true
-            break svixLoop
-          }
-        }
-      }
-    }
+      (await findMatch(
+        decodedKeys,
+        parseCandidates(svixSignatures.join(' ').trim().split(/\s+/)),
+        buildCanonicalBytes(svixId, svixTimestamp, rawBody),
+      )) !== null
 
     hints.push({
       code: 'LEGACY_SVIX_HEADERS_DETECTED',

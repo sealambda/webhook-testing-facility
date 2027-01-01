@@ -30,11 +30,13 @@ follows. Only the latest commit of `main` receives security fixes.
 - **Separate teams with `FACILITIES_JSON`.** Facilities that it does not list
   all share the same read token. See
   [Facilities](docs/reference/configuration.md#facilities).
-- **Leave `ALLOW_CF_ACCESS_AUTH` off unless Cloudflare Access covers every
-  hostname of the Worker.** The Worker trusts the header
-  `Cf-Access-Authenticated-User-Email` and does not verify the Access JWT. On a
-  hostname without Access, such as `*.workers.dev`, anyone can send that header,
-  read every event, change the ingest URL and the keys, and delete bins.
+- **Let only the right people through Cloudflare Access.** With
+  `ALLOW_CF_ACCESS_AUTH`, everybody whom the policy of the Access application
+  lets in has full control of every facility, also of those in
+  `FACILITIES_JSON`. The Worker verifies the JWT of Access, so a hostname
+  without Access, such as `*.workers.dev`, stays closed. Set `CF_ACCESS_AUD` to
+  the applications of this Worker only. See
+  [Cloudflare Access](docs/reference/configuration.md#cloudflare-access).
 - **Remember that deleted data remains recoverable.** Cloudflare keeps up to 30
   days of recovery history for a SQLite Durable Object. It holds deleted events
   and removed signing secrets, so avoid live production payloads that must be
@@ -53,7 +55,10 @@ A change that breaks one of these is a vulnerability:
 3. **Comparisons take constant time.** Tokens are compared with
    `crypto.subtle.timingSafeEqual` over SHA-256 digests, and signatures with
    `crypto.subtle.verify`.
-4. **The server sends no request to an address that a user supplies.**
+4. **The server sends no request to an address that a user supplies.** Its only
+   request loads the public keys of Cloudflare Access from
+   `<team>.cloudflareaccess.com`. The operator sets the team, and the Worker
+   accepts no other host.
 5. **A payload is never rendered as HTML or SVG.** The inspector shows it as
    text, and its Content Security Policy allows only its own files.
 6. **API and ingest responses are not cached or sniffed.** They set

@@ -27,6 +27,10 @@ the cause is proven.
 | Signed a re-serialized body         | Signed compact JSON, then sent different bytes                      |
 | Signed the body alone               | Left `webhook-id` and `webhook-timestamp` out of the signed content |
 | Signature sent as hex               | Encoded the signature as hex, not Base64                            |
+| Signature is not in standard Base64 | Used the URL-safe alphabet, or left out the `=` padding             |
+| Signature without "v1," before it   | Sent `v1=<signature>`, or the signature alone                       |
+| Signed content in the wrong format  | Joined the ID, the timestamp and the body in another way            |
+| Signed other line breaks or no BOM  | Signed the body before its line breaks or byte order mark changed   |
 | Signatures joined with commas       | Separated several signatures with `,` and not with a space          |
 | Legacy `svix-*` headers             | Sent `svix-id` and the others, not `webhook-id`                     |
 | Timestamp in milliseconds           | Sent `webhook-timestamp` in milliseconds, not seconds               |
@@ -59,6 +63,7 @@ pnpm run dev
 
 Open <http://localhost:5173/playground> and load an example. The playground
 verifies a pasted webhook in your browser and sends nothing over the network.
+You can also paste a whole `curl` command, and sign an edited webhook again.
 
 ![The WTF playground with the example "Re-serialized JSON Bug". Keys, headers and body are on the left, and the verdict with the signed content is on the right.](docs/images/playground.webp)
 
@@ -149,8 +154,9 @@ curl -sS "${INGEST_URL%/in/*}/api/events" -H "Authorization: Bearer $READ_TOKEN"
   yourself, use **Copy as curl** in the inspector and replace the URL, which
   points at WTF. The command keeps the original timestamp, so a strict receiver
   refuses it after 5 minutes.
-- It verifies symmetric `v1` signatures (HMAC-SHA256). It reports asymmetric
-  `v1a` and `v2a` signatures, and skips them.
+- It verifies symmetric `v1` signatures (HMAC-SHA256) with a `whsec_` secret,
+  and asymmetric `v1a` signatures (Ed25519) with a `whpk_` public key. It
+  reports `v2a` signatures, and skips them.
 - It stores bodies, headers and the signing secrets that you enter without
   encryption of its own. Use test secrets. Anyone with the `READ_TOKEN` can read
   the bodies and headers, and anyone with access to the storage in your

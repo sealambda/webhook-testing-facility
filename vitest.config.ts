@@ -47,6 +47,8 @@ export default defineConfig({
                 DEFAULT_MAX_EVENTS: '1000',
                 DEFAULT_RETENTION_DAYS: '14',
                 ALLOW_CF_ACCESS_AUTH: 'false',
+                CF_ACCESS_TEAM_DOMAIN: '',
+                CF_ACCESS_AUD: '',
               },
             },
           }),

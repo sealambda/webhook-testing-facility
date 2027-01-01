@@ -4,6 +4,9 @@ export type Severity = 'ERROR' | 'WARN' | 'HINT'
 
 export type KeyStatus = 'active' | 'retiring' | 'staged'
 
+/** The signature version that a key checks: HMAC-SHA256 is `v1`, and Ed25519 is `v1a`. */
+export type KeyScheme = 'v1' | 'v1a'
+
 export type RotationState =
   'NONE' | 'SINGLE_ACTIVE' | 'DUAL_ROTATION_HEALTHY' | 'RETIRING_ONLY' | 'STAGED_READY'
 
@@ -53,8 +56,12 @@ export type DiagnosticCode =
   | 'TIMESTAMP_MILLISECONDS_DETECTED'
   | 'KEY_ENCODING_LITERAL_UTF8_HINT'
   | 'BODY_RESERIALIZED_HINT'
+  | 'BODY_WHITESPACE_MISMATCH_HINT'
   | 'SIGNATURE_HEX_ENCODING_HINT'
+  | 'SIGNATURE_BASE64URL_OR_UNPADDED_HINT'
+  | 'SIGNATURE_WRONG_PREFIX_HINT'
   | 'SIGNED_WITHOUT_METADATA_HINT'
+  | 'SIGNED_CONTENT_FORMAT_HINT'
   | 'SIGNATURE_COMMA_DELIMITED_SUSPECTED'
   | 'LEGACY_SVIX_HEADERS_DETECTED'
 
@@ -96,6 +103,8 @@ export interface KeyDiagnostic {
   id: string
   status: KeyStatus
   valid: boolean
+  /** Absent for a key that is not valid. */
+  scheme?: KeyScheme
   byteLength?: number
   error?: string
 }

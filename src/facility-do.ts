@@ -19,10 +19,10 @@ import {
   type SavedCredentials,
   VALID_KEY_STATUSES,
 } from './config.ts'
-import { decodeSecret } from './crypto-utils.ts'
 import { decodeUtf8, encodeBase64 } from './verify/base64.ts'
 import { findCause } from './verify/cause.ts'
 import { evaluateSkew, verifyWebhook } from './verify/engine.ts'
+import { decodeKeyMaterial } from './verify/keys.ts'
 import type { KeyStatus, LocalKey, Verdict, VerificationResult } from './verify/types.ts'
 
 const MS_PER_DAY = 86_400_000
@@ -67,6 +67,7 @@ export interface IngestEventResult {
 export interface ListEventsQuery {
   binId: string
   sinceSeq: number | undefined
+  beforeSeq: number | undefined
   limit: number | undefined
   webhookId: string | undefined
   webhookIdContains: string | undefined
@@ -243,9 +244,9 @@ export function validateKeys(raw: unknown, current: readonly LocalKey[]): LocalK
     const saved = current.filter((key) => key.id === id)
     const secret = entry.secret ?? (saved.length === 1 ? saved[0]?.secret : undefined)
     const trimmed = typeof secret === 'string' ? secret.trim() : ''
-    if (!decodeSecret(trimmed)) {
+    if (!decodeKeyMaterial(trimmed)) {
       throw new ConfigValidationError(
-        `The secret of key "${id}" must be "whsec_" followed by standard Base64.`,
+        `The secret of key "${id}" must be "whsec_" followed by standard Base64, or "whpk_" followed by an Ed25519 public key in standard Base64.`,
       )
     }
     return { id, status: entry.status as KeyStatus, secret: trimmed }
@@ -312,16 +313,19 @@ function toUint8Array(value: ArrayBuffer | Uint8Array): Uint8Array {
 
 export class FacilityDO extends DurableObject {
   private readonly sql: SqlStorage
+  private schemaReady = false
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env)
     this.sql = ctx.storage.sql
-    ctx.blockConcurrencyWhile(async () => {
-      this.initSchema()
-    })
   }
 
-  private initSchema(): void {
+  /**
+   * Not in the constructor, because the registry needs no tables. Call it outside a transaction: a
+   * rollback would take the tables away again.
+   */
+  private ensureSchema(): void {
+    if (this.schemaReady) return
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS facility_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -357,9 +361,11 @@ export class FacilityDO extends DurableObject {
       CREATE INDEX IF NOT EXISTS idx_events_webhook_id ON events(webhook_id);
       CREATE INDEX IF NOT EXISTS idx_events_sig_status ON events(sig_status);
     `)
+    this.schemaReady = true
   }
 
   private getOrInitMeta(binId: string): FacilityMetaRow {
+    this.ensureSchema()
     const existing = this.sql
       .exec('SELECT * FROM facility_meta WHERE id = 1')
       .toArray() as unknown as FacilityMetaRow[]
@@ -454,10 +460,11 @@ export class FacilityDO extends DurableObject {
     }
   }
 
-  async saveCredentials(binId: string, patch: SavedCredentials): Promise<void> {
+  /** Without `register`, the bin is not listed. */
+  async saveCredentials(binId: string, patch: SavedCredentials, register = true): Promise<void> {
     const { credentials } = await this.getBin(binId)
     await this.ctx.storage.put({
-      [BIN_KEY_PREFIX + binId]: true,
+      ...(register && { [BIN_KEY_PREFIX + binId]: true }),
       [CREDENTIALS_KEY_PREFIX + binId]: { ...credentials, ...patch },
     })
   }
@@ -467,6 +474,7 @@ export class FacilityDO extends DurableObject {
   }
 
   async ingestEvent(input: IngestEventInput): Promise<IngestEventResult> {
+    this.ensureSchema()
     const rawBodyCopy = input.rawBody.slice()
     const txResult = this.ctx.storage.transactionSync(() => {
       const meta = this.getOrInitMeta(input.binId)
@@ -521,6 +529,7 @@ export class FacilityDO extends DurableObject {
   }
 
   async listEvents(query: ListEventsQuery): Promise<ListEventsResponse> {
+    this.ensureSchema()
     const meta = this.getOrInitMeta(query.binId)
     const limit = Math.min(Math.max(query.limit ?? 50, 1), 200)
 
@@ -530,6 +539,10 @@ export class FacilityDO extends DurableObject {
     if (query.sinceSeq !== undefined && Number.isFinite(query.sinceSeq)) {
       conditions.push('seq > ?')
       params.push(query.sinceSeq)
+    }
+    if (query.beforeSeq !== undefined) {
+      conditions.push('seq < ?')
+      params.push(query.beforeSeq)
     }
     if (query.webhookId !== undefined && query.webhookId.length > 0) {
       conditions.push('webhook_id = ?')
@@ -558,9 +571,12 @@ export class FacilityDO extends DurableObject {
          ORDER BY seq ${orderDirection}
          LIMIT ?`,
         ...params,
-        limit,
+        // One more than asked for, which only says whether another page exists.
+        limit + 1,
       )
       .toArray() as unknown as EventSummaryRow[]
+    const hasMore = rows.length > limit
+    if (hasMore) rows.pop()
 
     const latestRow = this.sql
       .exec('SELECT MAX(seq) AS latest_seq FROM events')
@@ -640,10 +656,12 @@ export class FacilityDO extends DurableObject {
       events,
       retry_chains: Array.from(retryChainsMap.values()),
       latest_seq: latestSeq,
+      has_more: hasMore,
     }
   }
 
   async getEvent(eventId: string, nowMs: number): Promise<EventDetail | null> {
+    this.ensureSchema()
     const rows = this.sql
       .exec('SELECT * FROM events WHERE event_id = ? LIMIT 1', eventId)
       .toArray() as unknown as EventRow[]
@@ -708,6 +726,7 @@ export class FacilityDO extends DurableObject {
     patch: FacilityConfigPatch,
     binId: string = DEFAULT_BIN_ID,
   ): Promise<FacilityConfig> {
+    this.ensureSchema()
     const validated = validateConfigPatch(patch)
     const updated = this.ctx.storage.transactionSync(() => {
       const meta = this.getOrInitMeta(binId)
@@ -765,6 +784,7 @@ export class FacilityDO extends DurableObject {
   }
 
   async clearEvents(): Promise<{ deleted: number }> {
+    this.ensureSchema()
     const deleted = this.ctx.storage.transactionSync(() => {
       const countRows = this.sql
         .exec('SELECT COUNT(*) AS cnt FROM events')
@@ -780,8 +800,8 @@ export class FacilityDO extends DurableObject {
   /** Deletes the events, the settings and the alarm of this bin. */
   async deleteBin(): Promise<void> {
     await this.ctx.storage.deleteAll()
-    // This object stays in memory, and the constructor does not run again for the next webhook.
-    this.initSchema()
+    // This object stays in memory, and the next webhook needs the tables again.
+    this.schemaReady = false
   }
 
   /**
@@ -789,6 +809,7 @@ export class FacilityDO extends DurableObject {
    * because it is what the sender got.
    */
   async reverifyEvents(afterSeq: number, keys: LocalKey[]): Promise<ReverifyResponse> {
+    this.ensureSchema()
     const batch = this.sql
       .exec(
         'SELECT seq, body_bytes FROM events WHERE seq > ? ORDER BY seq LIMIT ?',
@@ -837,6 +858,7 @@ export class FacilityDO extends DurableObject {
   }
 
   override async alarm(): Promise<void> {
+    this.ensureSchema()
     const meta = this.getOrInitMeta(DEFAULT_BIN_ID)
     const cutoff = Date.now() - meta.retention_days * MS_PER_DAY
     this.sql.exec('DELETE FROM events WHERE received_at <= ?', cutoff)

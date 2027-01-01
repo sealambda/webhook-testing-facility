@@ -111,11 +111,17 @@ export function sendTestWebhook(binId: string, token: string): Promise<TestWebho
   })
 }
 
+interface ReverifyProgress {
+  checked: number
+  changed: number
+}
+
 /** Verifies every stored event with the current keys, one batch after the other. */
 export async function reverifyEvents(
   binId: string,
   token: string,
-): Promise<{ checked: number; changed: number }> {
+  onProgress?: (progress: ReverifyProgress) => void,
+): Promise<ReverifyProgress> {
   const total = { checked: 0, changed: 0 }
   let afterSeq: number | null = 0
   while (afterSeq !== null) {
@@ -127,6 +133,7 @@ export async function reverifyEvents(
     total.checked += batch.checked
     total.changed += batch.changed
     afterSeq = batch.next_after_seq
+    onProgress?.({ ...total })
   }
   return total
 }
@@ -148,6 +155,7 @@ export function fetchEvents(
   filters: {
     limit?: number | undefined
     sinceSeq?: number | undefined
+    beforeSeq?: number | undefined
     webhookIdContains?: string | undefined
     sigStatus?: string | undefined
   } = {},
@@ -155,6 +163,7 @@ export function fetchEvents(
   const params = new URLSearchParams()
   params.set('limit', String(filters.limit ?? 100))
   if (filters.sinceSeq !== undefined) params.set('since_seq', String(filters.sinceSeq))
+  if (filters.beforeSeq !== undefined) params.set('before_seq', String(filters.beforeSeq))
   if (filters.webhookIdContains) params.set('webhook_id_contains', filters.webhookIdContains)
   if (filters.sigStatus) params.set('sig_status', filters.sigStatus)
   return apiFetch<ListEventsResponse>(`${apiPrefix(binId)}/events?${params.toString()}`, token)

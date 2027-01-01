@@ -14,5 +14,7 @@ declare namespace Cloudflare {
     DEFAULT_MAX_EVENTS?: string
     DEFAULT_RETENTION_DAYS?: string
     ALLOW_CF_ACCESS_AUTH?: string
+    CF_ACCESS_TEAM_DOMAIN?: string
+    CF_ACCESS_AUD?: string
   }
 }

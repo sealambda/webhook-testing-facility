@@ -128,7 +128,7 @@ export const DIAGNOSTIC_TITLES: Record<DiagnosticCode, string> = {
   MALFORMED_SIGNATURE_TOKEN: 'Malformed signature token',
   UNKNOWN_SIGNATURE_VERSION: 'Unsupported signature version',
   INVALID_SIGNATURE_BASE64: 'Signature is not valid Base64',
-  NO_V1_SIGNATURE_FOUND: 'No v1 signature',
+  NO_V1_SIGNATURE_FOUND: 'No v1 or v1a signature',
   INVALID_LOCAL_KEY_FORMAT: 'A local key is unusable',
   NO_LOCAL_KEYS_CONFIGURED: 'No local keys to verify with',
   NO_USABLE_LOCAL_KEYS: 'No usable local key',
@@ -138,8 +138,12 @@ export const DIAGNOSTIC_TITLES: Record<DiagnosticCode, string> = {
   TIMESTAMP_MILLISECONDS_DETECTED: 'Timestamp in milliseconds',
   KEY_ENCODING_LITERAL_UTF8_HINT: 'Secret used without Base64-decoding',
   BODY_RESERIALIZED_HINT: 'Signed a re-serialized body',
+  BODY_WHITESPACE_MISMATCH_HINT: 'Signed other line breaks or no BOM',
   SIGNATURE_HEX_ENCODING_HINT: 'Signature sent as hex',
+  SIGNATURE_BASE64URL_OR_UNPADDED_HINT: 'Signature is not in standard Base64',
+  SIGNATURE_WRONG_PREFIX_HINT: 'Signature without "v1," before it',
   SIGNED_WITHOUT_METADATA_HINT: 'Signed the body alone',
+  SIGNED_CONTENT_FORMAT_HINT: 'Signed content in the wrong format',
   SIGNATURE_COMMA_DELIMITED_SUSPECTED: 'Signatures joined with commas',
   LEGACY_SVIX_HEADERS_DETECTED: 'Legacy svix-* headers',
 }
@@ -425,8 +429,12 @@ export function DiagnosticFactsStrip(props: {
 const PROBED_BUGS: [DiagnosticCode, string][] = [
   ['KEY_ENCODING_LITERAL_UTF8_HINT', 'the secret used without Base64-decoding'],
   ['BODY_RESERIALIZED_HINT', 'compact JSON signed instead of the sent bytes'],
+  ['BODY_WHITESPACE_MISMATCH_HINT', 'other line breaks or a byte order mark'],
   ['SIGNATURE_HEX_ENCODING_HINT', 'a signature sent as hex'],
+  ['SIGNATURE_BASE64URL_OR_UNPADDED_HINT', 'Base64 that is URL-safe or has no padding'],
+  ['SIGNATURE_WRONG_PREFIX_HINT', 'a signature without "v1," before it'],
   ['SIGNED_WITHOUT_METADATA_HINT', 'the body signed without its id and timestamp'],
+  ['SIGNED_CONTENT_FORMAT_HINT', 'the id, timestamp and body joined in another way'],
   ['SIGNATURE_COMMA_DELIMITED_SUSPECTED', 'signatures joined with commas'],
   ['LEGACY_SVIX_HEADERS_DETECTED', 'legacy svix-* headers'],
 ]
@@ -434,17 +442,20 @@ const PROBED_BUGS: [DiagnosticCode, string][] = [
 /** What is left to check when no probe could explain why the signature matches no key. */
 function NoMatchGuide({ result, body }: { result: VerificationResult; body: string | null }) {
   const isJson = body !== null && formatJsonPretty(body).isJson
+  const checkedKeys = new Set(result.matrix.map((cell) => `${cell.keyId} (${cell.keyStatus})`))
   const ruledOut = PROBED_BUGS.filter(
     ([code]) =>
       !result.hints.some((hint) => hint.code === code) &&
       // That probe needs a JSON body.
-      (isJson || code !== 'BODY_RESERIALIZED_HINT'),
+      (isJson || code !== 'BODY_RESERIALIZED_HINT') &&
+      // And that one needs an HMAC signature.
+      (code !== 'KEY_ENCODING_LITERAL_UTF8_HINT' ||
+        result.matrix.some((cell) => cell.tokenVersion === 'v1')),
   )
-  const keys = result.keys.filter((key) => key.valid).map((key) => `${key.id} (${key.status})`)
   return (
     <Section title="What to Check">
       <ul className="flex max-w-prose list-disc flex-col gap-1 pl-4 text-[13px] text-pretty">
-        <li>{`The secret: the sender may sign with another one than ${keys.join(' or ')}.`}</li>
+        <li>{`The secret: the sender may sign with another one than ${[...checkedKeys].join(' or ')}.`}</li>
         <li>
           The body: a proxy or middleware may have changed it after signing. Compare it with the
           signed content below.
@@ -457,9 +468,18 @@ function NoMatchGuide({ result, body }: { result: VerificationResult; body: stri
   )
 }
 
+/** The result of `inspectBodyBytes`. */
+export function BodyCues({ cues }: { cues: readonly string[] }) {
+  if (cues.length === 0) return null
+  return (
+    <p className="font-mono text-[11px] text-muted-foreground">{`Body: ${cues.join(' · ')}`}</p>
+  )
+}
+
 function SignedContent(props: {
   extracted: VerificationResult['extracted']
   body: string | null
+  bodyCues: readonly string[]
   open: boolean
 }) {
   const { webhookId, webhookTimestamp } = props.extracted
@@ -480,6 +500,7 @@ function SignedContent(props: {
               ? 'The sender must sign this prefix, followed by the raw body bytes. They are not plain UTF-8 text, so inspect them under Base64 Bytes.'
               : 'The sender must sign exactly this string: webhook-id, webhook-timestamp, and raw body joined with dots.'}
           </p>
+          <BodyCues cues={props.bodyCues} />
           <CodeBlock copyLabel={content !== null ? 'Copy signed content' : undefined}>
             {content ?? prefix}
           </CodeBlock>
@@ -494,9 +515,12 @@ function TokenKeyMatches(props: {
   anyMatched: boolean
   supported: boolean
   validBase64: boolean
+  version: string
   usableKeys: number
+  /** How many of the usable keys can check this version. */
+  compatibleKeys: number
 }) {
-  const { cells, anyMatched, supported, validBase64, usableKeys } = props
+  const { cells, anyMatched, supported, validBase64, version, usableKeys, compatibleKeys } = props
   if (cells.length === 0) {
     const label = !supported
       ? 'Skipped (unsupported version)'
@@ -504,7 +528,9 @@ function TokenKeyMatches(props: {
         ? 'Skipped (invalid Base64)'
         : usableKeys === 0
           ? 'No usable keys'
-          : 'Not evaluated'
+          : compatibleKeys === 0
+            ? `No ${version} key (needs ${version === 'v1a' ? 'whpk_' : 'whsec_'}...)`
+            : 'Not evaluated'
     return <span className="text-muted-foreground">{label}</span>
   }
   return (
@@ -527,14 +553,17 @@ function TokenKeyMatches(props: {
 export function VerificationReport(props: {
   result: VerificationResult
   body: string | null
+  bodyCues: readonly string[]
   liveNowMs?: number | undefined
 }) {
-  const { result, body, liveNowMs } = props
+  const { result, body, bodyCues, liveNowMs } = props
   const cause = findCause(result)
   const anyMatched = result.matrix.some((cell) => cell.matched)
   // Not whenever that error is present: the probes skip a signature that is not even Base64.
-  const unexplained = cause?.code === 'SIGNATURE_VERIFICATION_FAILED'
-  const usableKeys = result.keys.filter((key) => key.valid).length
+  // Without a key of the right scheme nothing was checked, so nothing is ruled out either.
+  const unexplained = cause?.code === 'SIGNATURE_VERIFICATION_FAILED' && result.matrix.length > 0
+  const validKeys = result.keys.filter((key) => key.valid)
+  const usableKeys = validKeys.length
   const invalidKeys = result.keys.filter((key) => !key.valid)
   const live =
     liveNowMs !== undefined
@@ -547,6 +576,7 @@ export function VerificationReport(props: {
       <SignedContent
         extracted={result.extracted}
         body={body}
+        bodyCues={bodyCues}
         open={unexplained || result.verdict === 'INVALID'}
       />
 
@@ -611,7 +641,12 @@ export function VerificationReport(props: {
                       anyMatched={anyMatched}
                       supported={token.supported}
                       validBase64={token.validBase64}
+                      version={token.version}
                       usableKeys={usableKeys}
+                      // A report from before v1a has no scheme, and all its keys are v1.
+                      compatibleKeys={
+                        validKeys.filter((key) => (key.scheme ?? 'v1') === token.version).length
+                      }
                     />
                   </TableCell>
                 </TableRow>
