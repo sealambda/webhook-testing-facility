@@ -35,7 +35,15 @@
   "overrides": [
     {
       "includes": ["web/src/components/ui/**"],
-      "linter": { "rules": { "a11y": { "noLabelWithoutControl": "off" } } }
+      "linter": {
+        "rules": {
+          "a11y": {
+            "noLabelWithoutControl": "off",
+            "useSemanticElements": "off",
+            "useKeyWithClickEvents": "off"
+          }
+        }
+      }
     },
     {
       "includes": ["src/**", "!**/*.test.ts"],

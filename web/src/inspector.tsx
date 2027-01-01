@@ -2,7 +2,6 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconDotsVertical,
-  IconKey,
   IconRefresh,
   IconX,
 } from '@tabler/icons-react'
@@ -18,8 +17,9 @@ import {
   type ListEventsResponse,
 } from '../../src/api.ts'
 import { clearEvents, fetchAuthStatus, patchConfig, setStoredToken } from './api.ts'
-import { AppHeader, HeaderPopover } from './app-header.tsx'
+import { AppHeader } from './app-header.tsx'
 import { useAppState } from './app-state.tsx'
+import { Alert, AlertAction, AlertDescription, AlertTitle } from './components/ui/alert.tsx'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -30,16 +30,37 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from './components/ui/alert-dialog.tsx'
-import { Button } from './components/ui/button.tsx'
+import { Button, buttonVariants } from './components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card.tsx'
 import { Checkbox } from './components/ui/checkbox.tsx'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from './components/ui/dropdown-menu.tsx'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from './components/ui/empty.tsx'
 import { Input } from './components/ui/input.tsx'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from './components/ui/input-group.tsx'
 import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
+import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from './components/ui/popover.tsx'
 import { EventDetailPane } from './event-detail.tsx'
 import { buildStarterCurl, formatIsoTime, formatRelativeTime, ingestEndpointUrl } from './format.ts'
-import { authQuery, configQuery, eventsQuery, facilityKey, latestSeqQuery } from './queries.ts'
+import {
+  authQuery,
+  configQuery,
+  eventsQuery,
+  facilitiesQuery,
+  facilityKey,
+  latestSeqQuery,
+} from './queries.ts'
 import {
   CodeBlock,
   CopyButton,
@@ -135,15 +156,21 @@ function Login({ bin }: { bin: string }) {
               <h2>Connect to Facility</h2>
             </CardTitle>
             <CardDescription>
-              Your READ_TOKEN is kept strictly in browser sessionStorage and sent only in the
-              Authorization header (never in URLs).
+              The READ_TOKEN is the password to the stored webhooks. It stays in this browser tab,
+              and is sent only in the Authorization header, never in a URL.
             </CardDescription>
           </CardHeader>
           <CardContent>
             <form className="flex flex-col gap-4" onSubmit={onSubmit}>
               <Label className="flex-col items-start">
                 Facility Bin ID
-                <Input name="bin" defaultValue={bin} placeholder="default" autoComplete="off" />
+                <Input
+                  name="bin"
+                  defaultValue={bin}
+                  placeholder="default"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                />
               </Label>
               <Label className="flex-col items-start">
                 READ_TOKEN
@@ -152,9 +179,16 @@ function Login({ bin }: { bin: string }) {
                   type="password"
                   defaultValue={token}
                   placeholder="Paste READ_TOKEN"
-                  autoComplete="off"
+                  autoComplete="current-password"
                 />
               </Label>
+              <p className="text-muted-foreground">
+                Lost it? Nobody can read it back, but whoever runs the Worker can set a new one:{' '}
+                <code className="font-mono text-foreground">READ_TOKEN</code>, or the{' '}
+                <code className="font-mono text-foreground">read_token</code> in{' '}
+                <code className="font-mono text-foreground">FACILITIES_JSON</code> if this bin has
+                its own. No event is lost.
+              </p>
               <ErrorBanner error={login.error} />
               {login.isPending && <StatusBanner>Checking credentials…</StatusBanner>}
               <Button type="submit" size="lg">
@@ -188,20 +222,18 @@ function Facility({ bin, token }: { bin: string; token: string }) {
   const navigate = useNavigate()
   const tickingNow = useTickingNow()
 
-  const [facilityInfoOpen, setFacilityInfoOpen] = useState(false)
   const [chaosOpen, setChaosOpen] = useState(false)
-  const [actionsOpen, setActionsOpen] = useState(false)
   const [confirmingClear, setConfirmingClear] = useState(false)
   const [chaosDraft, setChaosDraft] = useState<ChaosDraft>({})
   const [webhookIdInput, setWebhookIdInput] = useState<string | null>(null)
 
-  const chaosTriggerRef = useRef<HTMLButtonElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
 
   const events = useQuery(
     eventsQuery(bin, token, { sigStatus: verdict, webhookIdContains: webhook_id }),
   )
   const config = useQuery(configQuery(bin, token))
+  const facilities = useQuery(facilitiesQuery(bin, token))
 
   const applyChaos = useMutation({
     mutationFn: (patch: Parameters<typeof patchConfig>[2]) => patchConfig(bin, token, patch),
@@ -209,7 +241,6 @@ function Facility({ bin, token }: { bin: string; token: string }) {
       await queryClient.invalidateQueries({ queryKey: configQuery(bin, token).queryKey })
       setChaosDraft({})
       setChaosOpen(false)
-      chaosTriggerRef.current?.focus()
     },
   })
 
@@ -222,6 +253,12 @@ function Facility({ bin, token }: { bin: string; token: string }) {
       await queryClient.invalidateQueries({ queryKey: facilityKey(bin) })
     },
   })
+
+  const openBin = (next: string) =>
+    void setSearch({
+      bin: next === 'default' ? undefined : next,
+      ...(next !== bin && { event: undefined }),
+    })
 
   const disconnect = () => {
     setStoredToken('')
@@ -275,12 +312,15 @@ function Facility({ bin, token }: { bin: string; token: string }) {
   // Keyboard shortcuts: j/k (or arrows) to move in the feed, / to search, r to refresh.
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+      // A closed menu opens on an arrow key, and prevents the default.
+      if (ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) return
       const active = document.activeElement as HTMLElement | null
       const tag = active?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable) {
         return
       }
+      // An open menu or dialog uses the arrows and letters itself.
+      if (active?.closest('[role=menu], [role=dialog], [role=alertdialog]')) return
       if (ev.key === '/') {
         ev.preventDefault()
         searchInputRef.current?.focus()
@@ -322,72 +362,47 @@ function Facility({ bin, token }: { bin: string; token: string }) {
     setChaosDraft((prev) => ({ ...prev, ...patch }))
   }
 
-  const topError = events.error ?? latest.error ?? config.error ?? clear.error ?? applyChaos.error
+  const topError =
+    events.error ??
+    latest.error ??
+    config.error ??
+    facilities.error ??
+    clear.error ??
+    applyChaos.error
   const nowMs = Math.max(tickingNow, events.dataUpdatedAt, latest.dataUpdatedAt)
   const hasFilters = Boolean(verdict || webhook_id)
   const feedOnly = cn(event && 'max-lg:hidden')
+  const knownBins = facilities.data?.bins ?? []
+  // A bin that has received nothing yet is not in the list.
+  const bins = knownBins.includes(bin) ? knownBins : [...knownBins, bin]
 
   const headerControls = (
     <>
-      {/* Bin & Keys popover */}
-      <HeaderPopover
-        open={facilityInfoOpen}
-        onOpenChange={(next) => {
-          setFacilityInfoOpen(next)
-          if (next) {
-            setChaosOpen(false)
-            setActionsOpen(false)
-          }
-        }}
-        className="w-80"
-        trigger={
-          <>
-            <span className="font-mono">{`bin: ${bin}`}</span>
-            {cfg && (
-              <span className="ml-1 inline-flex items-center gap-0.5 text-muted-foreground">
-                <IconKey aria-hidden className="size-3" />
-                {cfg.configured_keys.length}
-              </span>
-            )}
-            <IconChevronDown
-              data-icon="inline-end"
-              className={cn(facilityInfoOpen && 'rotate-180')}
-            />
-          </>
-        }
+      <span aria-hidden className="text-muted-foreground max-sm:hidden">
+        Bin
+      </span>
+      <NativeSelect
+        aria-label="Bin"
+        size="sm"
+        className="min-w-24 font-mono max-sm:flex-1 sm:max-w-56"
+        value={bin}
+        onChange={(ev) => openBin(ev.target.value)}
       >
-        <div className="flex flex-col gap-3 text-xs">
-          <form
-            className="flex flex-col gap-1.5"
-            onSubmit={(ev) => {
-              ev.preventDefault()
-              const nextBin = String(new FormData(ev.currentTarget).get('bin')).trim() || 'default'
-              setFacilityInfoOpen(false)
-              void setSearch({
-                bin: nextBin === 'default' ? undefined : nextBin,
-                ...(nextBin !== bin && { event: undefined }),
-              })
-            }}
-          >
-            <Label className="text-[11px] text-muted-foreground">Facility Bin ID</Label>
-            <div className="flex gap-1.5">
-              <Input
-                key={bin}
-                name="bin"
-                defaultValue={bin}
-                placeholder="default"
-                className="font-mono"
-                autoComplete="off"
-              />
-              <Button type="submit" variant="outline" size="sm">
-                Switch
-              </Button>
-            </div>
-          </form>
+        {bins.map((id) => (
+          <NativeSelectOption key={id}>{id}</NativeSelectOption>
+        ))}
+      </NativeSelect>
 
+      <Popover>
+        <PopoverTrigger render={<Button variant="outline" size="sm" />}>
+          Details
+          <IconChevronDown data-icon="inline-end" />
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-80">
+          <PopoverTitle className="sr-only">Bin details</PopoverTitle>
           {cfg && (
             <>
-              <div className="flex flex-col gap-1 border-t pt-2.5">
+              <div className="flex flex-col gap-1">
                 <div className="text-[11px] font-medium text-muted-foreground">
                   Configured Signing Keys
                 </div>
@@ -437,143 +452,146 @@ function Facility({ bin, token }: { bin: string; token: string }) {
               />
             </div>
           </div>
-        </div>
-      </HeaderPopover>
 
-      {/* Chaos / Response popover */}
-      <HeaderPopover
-        open={chaosOpen}
-        onOpenChange={(next) => {
-          setChaosOpen(next)
-          if (next) {
-            setFacilityInfoOpen(false)
-            setActionsOpen(false)
-          }
-        }}
-        triggerRef={chaosTriggerRef}
-        triggerClassName={cn(
-          chaosActive && 'border-amber-400/40 bg-amber-400/10 text-amber-400 hover:bg-amber-400/15',
-        )}
-        className="w-72"
-        trigger={
-          <>
-            <span className="font-mono tabular-nums">
-              {chaosActive
-                ? `Chaos: ${cfg.chaos_status}`
-                : cfg
-                  ? `Response: ${cfg.chaos_status}${cfg.strict_reject ? ' · 401' : ''}`
-                  : 'Response'}
-            </span>
-            <IconChevronDown data-icon="inline-end" className={cn(chaosOpen && 'rotate-180')} />
-          </>
-        }
-      >
-        {cfg ? (
           <form
-            className="flex flex-col gap-3"
-            // The server validates. The browser would also refuse a delay between two steps of 50 ms.
-            noValidate
+            className="flex flex-col gap-1 border-t pt-2.5"
             onSubmit={(ev) => {
               ev.preventDefault()
-              applyChaos.mutate({
-                chaos_status: Number(chaosStatusValue) as AllowedChaosStatus,
-                response_delay_ms: Number(chaosDelayValue),
-                strict_reject: chaosStrictValue,
-              })
+              openBin(String(new FormData(ev.currentTarget).get('bin')).trim() || 'default')
             }}
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium">Chaos Controls</span>
-              {chaosActive && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => applyChaos.mutate({ chaos_status: 200, response_delay_ms: 0 })}
-                >
-                  Reset
-                </Button>
-              )}
+            <Label htmlFor="other-bin" className="text-[11px] text-muted-foreground">
+              Open a bin that is not in the list yet
+            </Label>
+            <div className="flex gap-1.5">
+              <Input
+                id="other-bin"
+                name="bin"
+                placeholder="bin-id"
+                className="font-mono"
+                autoComplete="off"
+                autoCapitalize="none"
+              />
+              <Button type="submit" variant="outline">
+                Open
+              </Button>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <Label className="flex-col items-start gap-1">
-                HTTP
-                <NativeSelect
-                  className="w-full"
-                  value={chaosStatusValue}
-                  onChange={(ev) => editChaos({ status: ev.target.value })}
-                >
-                  {ALLOWED_CHAOS_STATUSES.map((code) => (
-                    <NativeSelectOption key={code}>{code}</NativeSelectOption>
-                  ))}
-                </NativeSelect>
-              </Label>
-              <Label className="flex-col items-start gap-1">
-                Delay (ms)
-                <Input
-                  className="w-full font-mono tabular-nums"
-                  type="number"
-                  min={0}
-                  max={5000}
-                  step={50}
-                  value={chaosDelayValue}
-                  onChange={(ev) => editChaos({ delay: ev.target.value })}
-                />
-              </Label>
-            </div>
-            <div className="flex flex-col gap-1">
-              <Label>
-                <Checkbox
-                  checked={chaosStrictValue}
-                  onCheckedChange={(checked) => editChaos({ strict: checked })}
-                />
-                Strict 401 on invalid
-              </Label>
-              <p className="pl-6 text-[11px] text-muted-foreground">
-                Overrides the response with 401 when the signature is invalid.
-              </p>
-            </div>
-            <ErrorBanner error={applyChaos.error} />
-            <Button type="submit" size="sm">
-              Apply Chaos
-            </Button>
           </form>
-        ) : (
-          <p className="text-xs text-muted-foreground">Loading facility config…</p>
-        )}
-      </HeaderPopover>
+        </PopoverContent>
+      </Popover>
 
-      {/* Overflow menu for destructive Clear Events */}
-      <HeaderPopover
-        open={actionsOpen}
-        onOpenChange={(next) => {
-          setActionsOpen(next)
-          if (next) {
-            setFacilityInfoOpen(false)
-            setChaosOpen(false)
+      <Popover open={chaosOpen} onOpenChange={setChaosOpen}>
+        <PopoverTrigger
+          render={
+            <Button
+              variant="outline"
+              size="sm"
+              className={cn(
+                'font-mono tabular-nums',
+                chaosActive &&
+                  'border-amber-400/40 bg-amber-400/10 text-amber-400 hover:bg-amber-400/15',
+              )}
+            />
           }
-        }}
-        triggerVariant="ghost"
-        triggerSize="icon-sm"
-        triggerLabel="Facility actions"
-        className="w-44 p-1"
-        trigger={<IconDotsVertical />}
-      >
-        <button
-          type="button"
-          className="flex w-full cursor-pointer items-center rounded-md px-2.5 py-1.5 text-left text-xs font-medium text-destructive transition-colors hover:bg-destructive/15"
-          onClick={() => {
-            setActionsOpen(false)
-            setConfirmingClear(true)
-          }}
         >
-          Clear Events
-        </button>
-      </HeaderPopover>
+          {chaosActive
+            ? `Chaos: ${cfg.chaos_status}`
+            : cfg
+              ? `Response: ${cfg.chaos_status}${cfg.strict_reject ? ' · 401' : ''}`
+              : 'Response'}
+          <IconChevronDown data-icon="inline-end" />
+        </PopoverTrigger>
+        <PopoverContent align="end">
+          {cfg ? (
+            <form
+              className="flex flex-col gap-3"
+              // The server validates. The browser would also refuse a delay between two steps of 50 ms.
+              noValidate
+              onSubmit={(ev) => {
+                ev.preventDefault()
+                applyChaos.mutate({
+                  chaos_status: Number(chaosStatusValue) as AllowedChaosStatus,
+                  response_delay_ms: Number(chaosDelayValue),
+                  strict_reject: chaosStrictValue,
+                })
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <PopoverTitle className="text-xs">Chaos Controls</PopoverTitle>
+                {chaosActive && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => applyChaos.mutate({ chaos_status: 200, response_delay_ms: 0 })}
+                  >
+                    Reset
+                  </Button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Label className="flex-col items-start gap-1">
+                  HTTP
+                  <NativeSelect
+                    className="w-full"
+                    value={chaosStatusValue}
+                    onChange={(ev) => editChaos({ status: ev.target.value })}
+                  >
+                    {ALLOWED_CHAOS_STATUSES.map((code) => (
+                      <NativeSelectOption key={code}>{code}</NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                </Label>
+                <Label className="flex-col items-start gap-1">
+                  Delay (ms)
+                  <Input
+                    className="w-full font-mono tabular-nums"
+                    type="number"
+                    min={0}
+                    max={5000}
+                    step={50}
+                    value={chaosDelayValue}
+                    onChange={(ev) => editChaos({ delay: ev.target.value })}
+                  />
+                </Label>
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label>
+                  <Checkbox
+                    checked={chaosStrictValue}
+                    onCheckedChange={(checked) => editChaos({ strict: checked })}
+                  />
+                  Strict 401 on invalid
+                </Label>
+                <p className="pl-6 text-[11px] text-muted-foreground">
+                  Overrides the response with 401 when the signature is invalid.
+                </p>
+              </div>
+              <ErrorBanner error={applyChaos.error} />
+              <Button type="submit" size="sm">
+                Apply Chaos
+              </Button>
+            </form>
+          ) : (
+            <p className="text-xs text-muted-foreground">Loading facility config…</p>
+          )}
+        </PopoverContent>
+      </Popover>
 
-      <Button variant="ghost" size="sm" onClick={disconnect}>
-        Disconnect
-      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={<Button variant="ghost" size="icon-sm" aria-label="Facility actions" />}
+        >
+          <IconDotsVertical />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-40">
+          <DropdownMenuItem onClick={disconnect}>Disconnect</DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem variant="destructive" onClick={() => setConfirmingClear(true)}>
+            Clear Events
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
     </>
   )
 
@@ -581,7 +599,7 @@ function Facility({ bin, token }: { bin: string; token: string }) {
     <>
       <AppHeader right={headerControls} />
 
-      {/* Mounted outside the popover so closing the menu never unmounts the dialog. */}
+      {/* Mounted outside the menu so closing the menu never unmounts the dialog. */}
       <AlertDialog open={confirmingClear} onOpenChange={setConfirmingClear}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -608,22 +626,24 @@ function Facility({ bin, token }: { bin: string; token: string }) {
 
       {/* Amber banner only when chaos is actively altering responses */}
       {chaosActive && cfg && (
-        <div
+        <Alert
           role="status"
-          className="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-amber-400/30 bg-amber-400/10 px-4 py-1.5 text-xs"
+          className="shrink-0 rounded-none border-x-0 border-t-0 border-amber-400/30 bg-amber-400/10 px-4 text-amber-400"
         >
-          <IconAlertTriangle aria-hidden className="size-4 shrink-0 text-amber-400" />
-          <strong className="font-medium text-amber-400">Chaos active.</strong>
-          <span>{describeResponses(cfg)}</span>
-          <Button
-            variant="outline"
-            size="xs"
-            className="ml-auto"
-            onClick={() => applyChaos.mutate({ chaos_status: 200, response_delay_ms: 0 })}
-          >
-            Reset
-          </Button>
-        </div>
+          <IconAlertTriangle aria-hidden />
+          <AlertTitle>Chaos active.</AlertTitle>
+          <AlertDescription className="text-foreground">{describeResponses(cfg)}</AlertDescription>
+          <AlertAction>
+            <Button
+              variant="outline"
+              size="xs"
+              className="text-foreground"
+              onClick={() => applyChaos.mutate({ chaos_status: 200, response_delay_ms: 0 })}
+            >
+              Reset
+            </Button>
+          </AlertAction>
+        </Alert>
       )}
 
       {topError && (
@@ -632,12 +652,11 @@ function Facility({ bin, token }: { bin: string; token: string }) {
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 lg:grid-cols-[21rem_minmax(0,1fr)] xl:grid-cols-[23rem_minmax(0,1fr)]">
+      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[21rem_minmax(0,1fr)] xl:grid-cols-[23rem_minmax(0,1fr)]">
         <aside className={cn('flex min-h-0 flex-col border-r bg-card/30', feedOnly)}>
           {/* Attached feed toolbar */}
           <div className="flex shrink-0 flex-col gap-2 border-b bg-card/60 p-3">
             <form
-              className="relative flex items-center"
               onSubmit={(ev) => {
                 ev.preventDefault()
                 const next = (webhookIdInput ?? webhook_id ?? '').trim() || undefined
@@ -645,27 +664,31 @@ function Facility({ bin, token }: { bin: string; token: string }) {
                 setWebhookIdInput(null)
               }}
             >
-              <Input
-                ref={searchInputRef}
-                aria-label="webhook-id"
-                placeholder="Search webhook-id… (/)"
-                className="pr-7 font-mono"
-                value={webhookIdInput ?? webhook_id ?? ''}
-                onChange={(ev) => setWebhookIdInput(ev.target.value)}
-              />
-              {(webhookIdInput ?? webhook_id) && (
-                <button
-                  type="button"
-                  aria-label="Clear search"
-                  className="absolute right-1.5 rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
-                  onClick={() => {
-                    setWebhookIdInput(null)
-                    void setSearch({ webhook_id: undefined })
-                  }}
-                >
-                  <IconX className="size-3.5" />
-                </button>
-              )}
+              <InputGroup>
+                <InputGroupInput
+                  ref={searchInputRef}
+                  aria-label="webhook-id"
+                  placeholder="Search webhook-id… (/)"
+                  autoCapitalize="none"
+                  className="font-mono"
+                  value={webhookIdInput ?? webhook_id ?? ''}
+                  onChange={(ev) => setWebhookIdInput(ev.target.value)}
+                />
+                {(webhookIdInput ?? webhook_id) && (
+                  <InputGroupAddon align="inline-end">
+                    <InputGroupButton
+                      size="icon-xs"
+                      aria-label="Clear search"
+                      onClick={() => {
+                        setWebhookIdInput(null)
+                        void setSearch({ webhook_id: undefined })
+                      }}
+                    >
+                      <IconX />
+                    </InputGroupButton>
+                  </InputGroupAddon>
+                )}
+              </InputGroup>
             </form>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -861,15 +884,13 @@ function EventFeed(props: {
           <EmptyDescription>Send a Standard Webhooks POST request to this bin:</EmptyDescription>
         </EmptyHeader>
         <CodeBlock copyLabel="Copy test curl">{starter}</CodeBlock>
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Link
-            to="/playground"
-            search={(prev: InspectorSearch) => prev}
-            className="text-xs font-medium text-primary underline-offset-4 hover:underline"
-          >
-            Open Playground →
-          </Link>
-        </div>
+        <Link
+          to="/playground"
+          search={(prev: InspectorSearch) => prev}
+          className={buttonVariants({ variant: 'outline', size: 'sm', className: 'self-start' })}
+        >
+          Open Playground
+        </Link>
       </Empty>
     )
   }

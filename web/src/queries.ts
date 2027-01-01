@@ -1,5 +1,11 @@
 import { keepPreviousData, QueryClient, queryOptions } from '@tanstack/react-query'
-import { fetchAuthStatus, fetchConfig, fetchEventDetail, fetchEvents } from './api.ts'
+import {
+  fetchAuthStatus,
+  fetchConfig,
+  fetchEventDetail,
+  fetchEvents,
+  fetchFacilities,
+} from './api.ts'
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -25,6 +31,13 @@ export const configQuery = (bin: string, token: string) =>
   queryOptions({
     queryKey: [...facilityKey(bin), 'config'],
     queryFn: () => fetchConfig(bin, token),
+  })
+
+/** The same for every bin, but under the key of one, so that Refresh also finds new bins. */
+export const facilitiesQuery = (bin: string, token: string) =>
+  queryOptions({
+    queryKey: [...facilityKey(bin), 'facilities'],
+    queryFn: () => fetchFacilities(token),
   })
 
 export const eventsQuery = (

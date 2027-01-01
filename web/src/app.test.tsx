@@ -100,6 +100,7 @@ function stubApi(
       return Response.json({ authorized, auth_method })
     }
     if (!authorized) return Response.json({ message: 'Unauthorized.' }, { status: 401 })
+    if (url.pathname === '/api/facilities') return Response.json({ bins: ['default', 'alpha'] })
     if (url.pathname.endsWith('/config')) {
       if (init.method === 'PATCH') chaos = { ...chaos, ...JSON.parse(String(init.body)) }
       return Response.json({ ...config, ...chaos })
@@ -163,6 +164,10 @@ const shownEvent = () => {
 const inFeed = (text: string) =>
   within(document.querySelector('aside') ?? document.body).getByText(text)
 const input = (label: string) => screen.getByLabelText<HTMLInputElement>(label)
+const chooseAction = async (name: string) => {
+  fireEvent.click(await screen.findByRole('button', { name: 'Facility actions' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name }))
+}
 
 beforeEach(() => {
   vi.stubGlobal('scrollTo', vi.fn())
@@ -196,14 +201,16 @@ describe('Live Inspector', () => {
     const { requests, receive } = stubApi()
     openApp('/')
     fireEvent.click(await screen.findByRole('button', { name: 'Response: 200' }))
+    fireEvent.change(await screen.findByLabelText('Delay (ms)'), { target: { value: '125' } })
     const autoRefresh = await screen.findByRole('checkbox', { name: 'Auto-refresh', checked: true })
     fireEvent.click(autoRefresh)
+    // A click outside closes the popover. Its focus handling needs real timers to finish.
+    await waitFor(() => expect(screen.queryByText('Apply Chaos')).toBeNull())
     vi.useFakeTimers()
     fireEvent.click(autoRefresh)
     const filter = input('webhook-id')
-    filter.focus()
+    act(() => filter.focus())
     fireEvent.change(filter, { target: { value: 'half-typed' } })
-    fireEvent.change(input('Delay (ms)'), { target: { value: '125' } })
 
     // Let the 250ms search debounce settle before measuring idle polls.
     await act(() => vi.advanceTimersByTimeAsync(350))
@@ -219,6 +226,9 @@ describe('Live Inspector', () => {
     expect(input('webhook-id')).toBe(filter)
     expect(filter.value).toBe('half-typed')
     expect(document.activeElement).toBe(filter)
+    // Closing the popover must not lose the delay.
+    fireEvent.click(screen.getByRole('button', { name: 'Response: 200' }))
+    await act(() => vi.advanceTimersByTimeAsync(50))
     expect(input('Delay (ms)').value).toBe('125')
   })
 
@@ -317,6 +327,43 @@ describe('Live Inspector', () => {
     expect(window.location.pathname + window.location.search).toBe(link)
   })
 
+  it('switches the bin with the selector, and lists an unknown bin while it is open', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { requests } = stubApi()
+    openApp('/?event=evt_a&verdict=INVALID')
+    await waitFor(() => expect(shownEvent()).toBe('evt_a'))
+    const options = () =>
+      Array.from(screen.getByLabelText<HTMLSelectElement>('Bin').options, (option) => option.value)
+    await waitFor(() => expect(options()).toEqual(['default', 'alpha']))
+
+    fireEvent.change(input('Bin'), { target: { value: 'alpha' } })
+    // The event belongs to the old bin, but the filter still makes sense.
+    await waitFor(() => expect(window.location.search).toBe('?verdict=INVALID&bin=alpha'))
+    await waitFor(() => expect(requests).toContain('/api/facilities/alpha/config'))
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    fireEvent.change(await screen.findByLabelText('Open a bin that is not in the list yet'), {
+      target: { value: ' new-bin ' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }))
+    await waitFor(() => expect(options()).toEqual(['default', 'alpha', 'new-bin']))
+    expect(input('Bin').value).toBe('new-bin')
+  })
+
+  it('leaves the arrow keys to an open menu', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi()
+    openApp('/')
+    await screen.findByText('msg_b')
+    fireEvent.click(screen.getByRole('button', { name: 'Facility actions' }))
+    const item = await screen.findByRole('menuitem', { name: 'Disconnect' })
+    item.focus()
+    fireEvent.keyDown(item, { key: 'ArrowDown' })
+    fireEvent.keyDown(item, { key: 'j' })
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    expect(window.location.search).toBe('')
+  })
+
   it('opens a link after the login, when the recipient has no token yet', async () => {
     stubApi()
     const link = '/?bin=alpha&event=evt_a&verdict=INVALID'
@@ -333,8 +380,7 @@ describe('Live Inspector', () => {
     stubApi()
     openApp('/?event=evt_a')
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
-    fireEvent.click(screen.getByRole('button', { name: 'Facility actions' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Clear Events' }))
+    await chooseAction('Clear Events')
     fireEvent.click(await screen.findByRole('button', { name: 'Delete events' }))
     await screen.findByText('No webhook events captured yet.')
     expect(window.location.search).toBe('')
@@ -355,7 +401,7 @@ describe('Live Inspector', () => {
     const { requests } = stubApi()
     openApp('/?event=evt_a')
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
-    fireEvent.click(screen.getByText('Disconnect'))
+    await chooseAction('Disconnect')
     await screen.findByText('Connect to Facility')
     const count = requests.length
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
@@ -369,11 +415,11 @@ describe('Live Inspector', () => {
   it('stays disconnected behind Cloudflare Access until the next login', async () => {
     stubApi({ access: true })
     openApp('/')
-    fireEvent.click(await screen.findByText('Disconnect'))
+    await chooseAction('Disconnect')
     await screen.findByText('Connect to Facility')
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
     fireEvent.click(screen.getByText('Connect'))
-    await screen.findByText('Disconnect')
+    await screen.findByRole('button', { name: 'Facility actions' })
   })
 
   it('shows a hostile payload and header as text only', async () => {

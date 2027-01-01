@@ -1,6 +1,7 @@
 import {
   IconAlertTriangle,
   IconCheck,
+  IconChevronDown,
   IconCircleCheck,
   IconCircleX,
   IconCopy,
@@ -20,6 +21,11 @@ import type {
 import { Alert, AlertDescription, AlertTitle } from './components/ui/alert.tsx'
 import { Badge } from './components/ui/badge.tsx'
 import { Button } from './components/ui/button.tsx'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from './components/ui/collapsible.tsx'
 import {
   Table,
   TableBody,
@@ -461,21 +467,25 @@ function SignedContent(props: {
   const prefix = `${webhookId}.${webhookTimestamp}.`
   const content = props.body === null ? null : prefix + props.body
   return (
-    <details open={props.open} className="group">
-      <summary className="w-fit cursor-pointer py-1 text-xs font-semibold tracking-wide text-muted-foreground uppercase hover:text-foreground">
+    // The key applies a new default when the verdict changes, and keeps the choice of the user until then.
+    <Collapsible key={String(props.open)} defaultOpen={props.open}>
+      <CollapsibleTrigger render={<Button variant="outline" size="sm" />}>
         Signed Content
-      </summary>
-      <div className="mt-2 flex flex-col gap-2">
-        <p className="max-w-prose text-xs text-muted-foreground text-pretty">
-          {content === null
-            ? 'The sender must sign this prefix, followed by the raw body bytes. They are not plain UTF-8 text, so inspect them under Base64 Bytes.'
-            : 'The sender must sign exactly this string: webhook-id, webhook-timestamp, and raw body joined with dots.'}
-        </p>
-        <CodeBlock copyLabel={content !== null ? 'Copy signed content' : undefined}>
-          {content ?? prefix}
-        </CodeBlock>
-      </div>
-    </details>
+        <IconChevronDown data-icon="inline-end" />
+      </CollapsibleTrigger>
+      <CollapsibleContent hiddenUntilFound className="mt-2">
+        <div className="flex flex-col gap-2">
+          <p className="max-w-prose text-xs text-muted-foreground text-pretty">
+            {content === null
+              ? 'The sender must sign this prefix, followed by the raw body bytes. They are not plain UTF-8 text, so inspect them under Base64 Bytes.'
+              : 'The sender must sign exactly this string: webhook-id, webhook-timestamp, and raw body joined with dots.'}
+          </p>
+          <CodeBlock copyLabel={content !== null ? 'Copy signed content' : undefined}>
+            {content ?? prefix}
+          </CodeBlock>
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
 

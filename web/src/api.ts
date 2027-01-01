@@ -1,6 +1,7 @@
 import type {
   AuthStatus,
   EventDetail,
+  FacilitiesResponse,
   FacilityConfig,
   FacilityConfigResponse,
   ListEventsResponse,
@@ -55,6 +56,10 @@ async function apiFetch<T>(path: string, token: string, init: RequestInit = {}):
 
 export function fetchAuthStatus(binId: string, token: string): Promise<AuthStatus> {
   return apiFetch<AuthStatus>(`${apiPrefix(binId)}/auth/status`, token)
+}
+
+export function fetchFacilities(token: string): Promise<FacilitiesResponse> {
+  return apiFetch<FacilitiesResponse>('/api/facilities', token)
 }
 
 export function fetchConfig(binId: string, token: string): Promise<FacilityConfigResponse> {

@@ -6,6 +6,12 @@ import { useAppState } from './app-state.tsx'
 import { Button } from './components/ui/button.tsx'
 import { Empty, EmptyDescription } from './components/ui/empty.tsx'
 import { Input } from './components/ui/input.tsx'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from './components/ui/input-group.tsx'
 import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { Textarea } from './components/ui/textarea.tsx'
@@ -50,6 +56,7 @@ function KeyRow(props: {
         className="w-28 font-mono"
         aria-label="Key ID"
         placeholder="key-id"
+        autoCapitalize="none"
         value={row.id}
         onChange={(ev) => onChange({ id: ev.target.value })}
       />
@@ -62,26 +69,25 @@ function KeyRow(props: {
         <NativeSelectOption>retiring</NativeSelectOption>
         <NativeSelectOption>staged</NativeSelectOption>
       </NativeSelect>
-      <div className="relative flex min-w-44 flex-1 items-center">
-        <Input
+      <InputGroup className="w-auto min-w-44 flex-1">
+        <InputGroupInput
           type={revealed ? 'text' : 'password'}
-          className="pr-8 font-mono"
+          className="font-mono"
           aria-label="Signing secret"
           placeholder="whsec_..."
           value={row.secret}
           onChange={(ev) => onChange({ secret: ev.target.value })}
         />
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          className="absolute right-1 text-muted-foreground hover:text-foreground"
-          aria-label={revealed ? 'Hide secret' : 'Show secret'}
-          onClick={() => setRevealed((prev) => !prev)}
-        >
-          {revealed ? <IconEyeOff /> : <IconEye />}
-        </Button>
-      </div>
+        <InputGroupAddon align="inline-end">
+          <InputGroupButton
+            size="icon-xs"
+            aria-label={revealed ? 'Hide secret' : 'Show secret'}
+            onClick={() => setRevealed((prev) => !prev)}
+          >
+            {revealed ? <IconEyeOff /> : <IconEye />}
+          </InputGroupButton>
+        </InputGroupAddon>
+      </InputGroup>
       <Button
         type="button"
         variant="ghost"
@@ -177,7 +183,7 @@ export function PlaygroundPage() {
         </Button>
       </div>
 
-      <div className="grid min-h-0 flex-1 lg:grid-cols-2 lg:overflow-hidden">
+      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-2 lg:overflow-hidden">
         <section className="flex flex-col gap-5 border-b p-5 lg:overflow-y-auto lg:border-r lg:border-b-0">
           <Section title="Signing Keys">
             <div className="flex flex-col gap-2">

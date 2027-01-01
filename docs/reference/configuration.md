@@ -18,6 +18,20 @@ the Worker in the Cloudflare dashboard. For local development, put it in
 
 Generate each token with `openssl rand -hex 32`.
 
+### If you lose the read token
+
+`READ_TOKEN` is a password, not an encryption key. Cloudflare does not show a
+secret again, so you cannot recover it, but you can replace it:
+
+```bash
+openssl rand -hex 32 # save this value in your password manager
+pnpm exec wrangler secret put READ_TOKEN
+```
+
+The old token stops working, and the facility keeps its events and settings. For
+a facility in `FACILITIES_JSON`, set that whole secret again with a new
+`read_token`.
+
 ### Signing secrets
 
 A key is `whsec_` followed by standard Base64. Each key has a status:
@@ -80,6 +94,9 @@ A facility, or bin, is a separate store of events with its own settings. The
 paths without a bin ID use the facility `default`. Any other bin ID creates a
 facility on first use: `/in/<binId>/<INGEST_TOKEN>`. A bin ID has 1 to 64
 letters, digits, `_` or `-`.
+
+The inspector lists the facilities that your token can read. One that is not in
+`FACILITIES_JSON` appears after its first webhook, and stays in the list.
 
 By default every facility uses the same tokens and keys, so whoever can read one
 can read all of them. `FACILITIES_JSON` gives a facility its own:

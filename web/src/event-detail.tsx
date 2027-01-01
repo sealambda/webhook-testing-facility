@@ -198,7 +198,7 @@ export function EventDetailPane(props: {
               </time>
               <span className="inline-flex items-center gap-1">
                 <span>id:</span>
-                <span>{data.event_id}</span>
+                <span className="break-all">{data.event_id}</span>
                 <CopyButton
                   label="Copy event id"
                   text={() => data.event_id}
@@ -215,20 +215,24 @@ export function EventDetailPane(props: {
             <SecondaryDiagnostics result={data.verification} />
             <DiagnosticFactsStrip result={data.verification} liveNowMs={nowMs} />
             {data.verification.verdict !== 'VALID' && effectiveTab !== 'verification' && (
-              <button
-                type="button"
-                className="w-fit cursor-pointer text-xs font-medium text-primary underline-offset-4 hover:underline"
+              <Button
+                variant="outline"
+                size="sm"
+                className="self-start"
                 onClick={() => setTab('verification')}
               >
-                Inspect verification &amp; signed content →
-              </button>
+                Inspect verification &amp; signed content
+              </Button>
             )}
           </div>
 
           {/* Top-level tabbed detail content */}
           <div className="flex min-w-0 flex-1 flex-col px-5 py-4">
             <Tabs value={effectiveTab} onValueChange={(value) => setTab(value as DetailTab)}>
-              <TabsList variant="line" className="w-full justify-start border-b pb-1">
+              <TabsList
+                variant="line"
+                className="w-full flex-wrap justify-start border-b pb-1 group-data-horizontal/tabs:h-auto *:h-auto max-sm:*:px-1.5"
+              >
                 <TabsTrigger value="payload" className="flex-none px-2.5">
                   Payload
                 </TabsTrigger>
@@ -325,34 +329,22 @@ function PayloadView(props: {
   ]
 
   return (
-    <div className="flex flex-col gap-2">
+    <Tabs value={format} onValueChange={(value) => onFormat(value as PayloadFormat)}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <fieldset
-          aria-label="Payload format"
-          className="inline-flex items-center gap-0.5 rounded-md border bg-card p-0.5"
-        >
+        <TabsList aria-label="Payload format">
           {formats.map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              aria-pressed={format === id}
-              className={cn(
-                'rounded-sm px-2 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                format === id
-                  ? 'bg-muted text-foreground'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-              onClick={() => onFormat(id)}
-            >
+            <TabsTrigger key={id} value={id} className="px-2">
               {label}
-            </button>
+            </TabsTrigger>
           ))}
-        </fieldset>
+        </TabsList>
         <CopyButton label="Copy" text={() => content} />
       </div>
-      {note && <p className="text-xs text-muted-foreground">{note}</p>}
-      <CodeBlock>{content}</CodeBlock>
-    </div>
+      <TabsContent value={format} className="flex flex-col gap-2">
+        {note && <p className="text-muted-foreground">{note}</p>}
+        <CodeBlock>{content}</CodeBlock>
+      </TabsContent>
+    </Tabs>
   )
 }
 
