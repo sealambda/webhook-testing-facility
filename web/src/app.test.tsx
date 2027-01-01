@@ -6,6 +6,7 @@ import type {
   EventDetail,
   EventSummary,
   FacilityConfigResponse,
+  KeyUpdate,
   RetryChainSummary,
 } from '../../src/api.ts'
 import { encodeBase64, encodeUtf8, verifyWebhook } from '../../src/verify/index.ts'
@@ -68,6 +69,7 @@ const config: FacilityConfigResponse = {
   retention_days: 14,
   created_at: 0,
   updated_at: 0,
+  ingest_token: 'ingest-canary',
   configured_keys: [],
 }
 
@@ -81,13 +83,15 @@ function stubApi(
     events?: EventSummary[]
     retryChains?: RetryChainSummary[]
     detailFor?: (id: string) => Promise<EventDetail | null>
+    config?: Partial<FacilityConfigResponse>
   } = {},
 ) {
   const { access = false } = options
   const requests: string[] = []
   let cleared = false
   let received = 2
-  let chaos = {}
+  let changes: Partial<FacilityConfigResponse> = { ...options.config }
+  const writes: [path: string, body: unknown][] = []
   const held = new Map<string, Promise<void>>()
   let slowList: Promise<void> | undefined
   const fetchStub = vi.fn(async (path: string, init: RequestInit) => {
@@ -102,8 +106,19 @@ function stubApi(
     if (!authorized) return Response.json({ message: 'Unauthorized.' }, { status: 401 })
     if (url.pathname === '/api/facilities') return Response.json({ bins: ['default', 'alpha'] })
     if (url.pathname.endsWith('/config')) {
-      if (init.method === 'PATCH') chaos = { ...chaos, ...JSON.parse(String(init.body)) }
-      return Response.json({ ...config, ...chaos })
+      if (init.method === 'PATCH') changes = { ...changes, ...JSON.parse(String(init.body)) }
+      return Response.json({ ...config, ...changes })
+    }
+    if (init.method === 'PUT') {
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      writes.push([url.pathname, body])
+      const created = url.pathname.split('/api/facilities/')[1]
+      if (created) return Response.json({ ...config, bin_id: created })
+      if (url.pathname.endsWith('/ingest-token')) changes.ingest_token = 'replaced-canary'
+      if (url.pathname.endsWith('/keys')) {
+        changes.configured_keys = (body as KeyUpdate[]).map(({ id, status }) => ({ id, status }))
+      }
+      return Response.json({ ...config, ...changes })
     }
     if (url.pathname.endsWith('/events')) {
       if (init.method === 'DELETE') cleared = true
@@ -132,6 +147,7 @@ function stubApi(
   vi.stubGlobal('fetch', fetchStub)
   return {
     requests,
+    writes,
     receive() {
       received += 1
     },
@@ -327,9 +343,9 @@ describe('Live Inspector', () => {
     expect(window.location.pathname + window.location.search).toBe(link)
   })
 
-  it('switches the bin with the selector, and lists an unknown bin while it is open', async () => {
+  it('switches the bin with the selector, and creates one only on request', async () => {
     window.sessionStorage.setItem('wtf_read_token', TOKEN)
-    const { requests } = stubApi()
+    const { requests, writes } = stubApi()
     openApp('/?event=evt_a&verdict=INVALID')
     await waitFor(() => expect(shownEvent()).toBe('evt_a'))
     const options = () =>
@@ -342,12 +358,75 @@ describe('Live Inspector', () => {
     await waitFor(() => expect(requests).toContain('/api/facilities/alpha/config'))
 
     fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
-    fireEvent.change(await screen.findByLabelText('Open a bin that is not in the list yet'), {
+    fireEvent.change(await screen.findByLabelText('Another bin'), {
       target: { value: ' new-bin ' },
     })
     fireEvent.click(screen.getByRole('button', { name: 'Open' }))
     await waitFor(() => expect(options()).toEqual(['default', 'alpha', 'new-bin']))
     expect(input('Bin').value).toBe('new-bin')
+    // A created bin refuses the shared ingest token, so a look at a bin must not create it.
+    expect(writes).toEqual([])
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    fireEvent.change(await screen.findByLabelText('Another bin'), { target: { value: 'created' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(window.location.search).toBe('?verdict=INVALID&bin=created'))
+    expect(writes).toEqual([['/api/facilities/created', undefined]])
+  })
+
+  it('replaces the ingest URL only after a confirmation', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi()
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Details' }))
+    await screen.findByText(`${window.location.origin}/in/ingest-canary`)
+    fireEvent.click(screen.getByRole('button', { name: 'Replace URL' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(writes).toEqual([])
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Replace URL' }))
+    await waitFor(() => expect(writes).toEqual([['/api/ingest-token', undefined]]))
+    await screen.findByText(`${window.location.origin}/in/replaced-canary`)
+  })
+
+  it('offers to create the ingest URL of an empty bin, then shows it in the test command', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    stubApi({ events: [], config: { ingest_token: null } })
+    openApp('/')
+    fireEvent.click(await screen.findByRole('button', { name: 'Create ingest URL' }))
+    await screen.findByText(/^curl .*\/in\/replaced-canary'/)
+  })
+
+  it('rotates keys, and keeps an unsaved secret when the popover closes', async () => {
+    window.sessionStorage.setItem('wtf_read_token', TOKEN)
+    const { writes } = stubApi({ config: { configured_keys: [{ id: 'old', status: 'active' }] } })
+    openApp('/')
+    const details = await screen.findByRole('button', { name: 'Details' })
+    fireEvent.click(details)
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit keys' }))
+    fireEvent.change(screen.getByLabelText('Key status'), { target: { value: 'retiring' } })
+    // The secret of a saved key is not known here, so there is no field for it.
+    expect(screen.queryByLabelText('Signing secret')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
+    const { value: secret } = input('Signing secret')
+    expect(secret).toMatch(/^whsec_[A-Za-z0-9+/]{43}=$/)
+
+    fireEvent.click(details)
+    await waitFor(() => expect(screen.queryByLabelText('Signing secret')).toBeNull())
+    fireEvent.click(details)
+    expect((await screen.findByLabelText<HTMLInputElement>('Signing secret')).value).toBe(secret)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save keys' }))
+    await screen.findByRole('button', { name: 'Edit keys' })
+    expect(writes).toEqual([
+      [
+        '/api/keys',
+        [
+          { id: 'old', status: 'retiring' },
+          { id: 'key-1', status: 'active', secret },
+        ],
+      ],
+    ])
+    expect(document.body.innerHTML + JSON.stringify(window.sessionStorage)).not.toContain(secret)
   })
 
   it('leaves the arrow keys to an open menu', async () => {

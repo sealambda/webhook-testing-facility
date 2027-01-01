@@ -17,7 +17,8 @@ flowchart LR
 
 For each webhook, the Worker:
 
-1. Compares the ingest token in constant time.
+1. Looks up the ingest token and the keys of the facility, and compares the
+   token in constant time.
 2. Reads the body as a stream, and stops when it is larger than the limit.
 3. Verifies the signature over the exact bytes.
 4. Stores the event in the Durable Object of the facility, which also picks the
@@ -67,10 +68,14 @@ same file, so a changed field fails the type check on both sides.
 - The response delay runs in the Worker, so a slow answer does not block the
   facility.
 - A Worker cannot list its Durable Objects, so one more object of the same
-  class, named `:registry`, remembers the bins that received a webhook. The
-  Worker writes to it after it stores the event, and a failure there does not
-  affect the webhook. `/api/facilities` returns only the bins that the token can
+  class, named `:registry`, remembers the bins that somebody created or that
+  received a webhook. `/api/facilities` returns only the bins that the token can
   read.
+- The registry also holds the ingest token and the signing keys that the
+  inspector saved for a bin. Each of the two wins over the secret of the Worker.
+  The Worker asks for them on every webhook and does not cache them, so a
+  replaced token stops at once. They are not in the object of the bin, because a
+  request with a wrong token would then create a database for any bin ID.
 - The columns `enc_mode`, `ephemeral_pub_b64` and `iv_b64` are reserved. Every
   event is stored as `plaintext`.
 
@@ -99,15 +104,15 @@ ranges.
 
 ## Threat model
 
-| Threat                           | Mitigation                                                                                                                                                                                                                                                    |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Someone else writes or reads     | `INGEST_TOKEN` and `READ_TOKEN` are separate, and their SHA-256 digests are compared in constant time. Without a token, the Worker refuses the request.                                                                                                       |
-| A signing secret leaks           | The API returns only the ID and the status of a key. Reports never contain a secret.                                                                                                                                                                          |
-| A log leaks a token or a payload | Biome forbids `console` in `src/`. `wrangler.jsonc` turns Workers Logs off, because an invocation log stores the request URL, which holds the ingest token, and the headers.                                                                                  |
-| A payload runs as a script       | React renders everything as text. A lint rule and a test forbid `innerHTML` and similar sinks. The Content Security Policy allows only the page's own files.                                                                                                  |
-| Server-side request forgery      | The Worker sends no request to an address that a user supplies.                                                                                                                                                                                               |
-| A large body or a long delay     | The body limit is 1 MiB by default and 7 MiB at most. The delay is 5 seconds at most.                                                                                                                                                                         |
-| Someone fills the storage        | Only a holder of an ingest token can store an event, and a facility keeps at most 10,000. There is no rate limit, and the shared `INGEST_TOKEN` works for any bin ID that `FACILITIES_JSON` does not list, so its holder can create any number of facilities. |
+| Threat                           | Mitigation                                                                                                                                                                                                                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Someone else writes or reads     | The ingest token and the read token are separate, and their SHA-256 digests are compared in constant time. Without a token, the Worker refuses the request.                                                                                               |
+| A signing secret leaks           | The API returns only the ID and the status of a key. Reports never contain a secret. The browser generates a new secret, so no response ever has one. In the storage, a saved secret has no encryption by WTF.                                            |
+| A log leaks a token or a payload | Biome forbids `console` in `src/`. `wrangler.jsonc` turns Workers Logs off, because an invocation log stores the request URL, which holds the ingest token, and the headers.                                                                              |
+| A payload runs as a script       | React renders everything as text. A lint rule and a test forbid `innerHTML` and similar sinks. The Content Security Policy allows only the page's own files.                                                                                              |
+| Server-side request forgery      | The Worker sends no request to an address that a user supplies.                                                                                                                                                                                           |
+| A large body or a long delay     | The body limit is 1 MiB by default and 7 MiB at most. The delay is 5 seconds at most.                                                                                                                                                                     |
+| Someone fills the storage        | Only a holder of an ingest token can store an event, and a facility keeps at most 10,000. There is no rate limit. The shared `INGEST_TOKEN`, if it is set, works for any bin ID without its own token, so its holder can create any number of facilities. |
 
 ## Non-goals
 

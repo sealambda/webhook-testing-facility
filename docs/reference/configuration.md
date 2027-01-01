@@ -1,7 +1,24 @@
 # Configuration
 
-The Worker reads its configuration from secrets and from plaintext variables. A
-facility also has settings of its own, which the inspector and the API change.
+Only `READ_TOKEN` is required. The inspector and the API change the ingest URL,
+the signing keys and the settings of each facility. The Worker reads the rest
+from secrets and from plaintext variables.
+
+## Ingest URL and signing keys
+
+The inspector shows both under **Details**:
+
+- **Ingest URL.** It ends in a token of 22 random characters. A new one replaces
+  the old one at once, and the old URL then answers 401.
+- **Signing keys.** A facility has up to 10, each with an ID, a
+  [status](#signing-secrets) and a secret. Nobody can read a saved secret back.
+  A change applies to new webhooks, and stored verdicts stay as they are.
+
+The ingest token and the list of keys are each saved for one facility. A saved
+value wins over the secret of the Worker, also after you change that secret.
+Until you save one, the facility uses `INGEST_TOKEN` and `SIGNING_SECRETS`, or
+its entry in `FACILITIES_JSON`. The first change of a key also saves the other
+keys that the facility has at that time.
 
 ## Secrets
 
@@ -9,12 +26,12 @@ Set a secret with `pnpm exec wrangler secret put <NAME>`, or in the settings of
 the Worker in the Cloudflare dashboard. For local development, put it in
 `.dev.vars`.
 
-| Name              | Description                                                                                                     |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| `INGEST_TOKEN`    | The secret part of the ingest URL, `/in/<INGEST_TOKEN>`. Without it, the Worker answers every webhook with 503. |
-| `READ_TOKEN`      | The bearer token of the inspector and of `/api/*`. Without it, the Worker answers every read with 401.          |
-| `SIGNING_SECRETS` | The keys that verify a signature. Without it, no webhook is verified.                                           |
-| `FACILITIES_JSON` | Optional. Tokens and keys for single [facilities](#facilities).                                                 |
+| Name              | Description                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| `READ_TOKEN`      | The bearer token of the inspector and of `/api/*`. Without it, the Worker answers every read with 401. |
+| `INGEST_TOKEN`    | Optional. The ingest token of every facility that has not saved its own.                               |
+| `SIGNING_SECRETS` | Optional. The keys of every facility that has not saved its own.                                       |
+| `FACILITIES_JSON` | Optional. Tokens and keys for single [facilities](#facilities).                                        |
 
 Generate each token with `openssl rand -hex 32`.
 
@@ -91,15 +108,18 @@ A lower `max_events` or `retention_days` deletes the events beyond it at once.
 ## Facilities
 
 A facility, or bin, is a separate store of events with its own settings. The
-paths without a bin ID use the facility `default`. Any other bin ID creates a
-facility on first use: `/in/<binId>/<INGEST_TOKEN>`. A bin ID has 1 to 64
+paths without a bin ID use the facility `default`. Create another one in the
+inspector under **Details**, which gives it its own ingest URL,
+`/in/<binId>/<token>`. If you set the shared `INGEST_TOKEN`, a webhook to
+`/in/<binId>/<INGEST_TOKEN>` also creates a facility. A bin ID has 1 to 64
 letters, digits, `_` or `-`.
 
 The inspector lists the facilities that your token can read. One that is not in
-`FACILITIES_JSON` appears after its first webhook, and stays in the list.
+`FACILITIES_JSON` appears when you create it or after its first webhook, and
+stays in the list.
 
-By default every facility uses the same tokens and keys, so whoever can read one
-can read all of them. `FACILITIES_JSON` gives a facility its own:
+By default every facility has the same read token, so whoever can read one can
+read all of them. `FACILITIES_JSON` gives a facility its own:
 
 ```json
 {
@@ -112,8 +132,9 @@ can read all of them. `FACILITIES_JSON` gives a facility its own:
 ```
 
 - `signing_secrets` takes every form of `SIGNING_SECRETS`.
-- A listed facility never falls back to the shared values. Without an
-  `ingest_token` or a `read_token`, it refuses webhooks or reads.
+- A listed facility never falls back to the shared values. Without a
+  `read_token` it refuses reads, and without an `ingest_token` it refuses
+  webhooks until you create its ingest URL in the inspector.
 - A facility that is not listed uses the shared values.
 - A value that is not a valid JSON object is ignored, and every facility uses
   the shared values.

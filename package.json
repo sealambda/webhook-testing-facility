@@ -24,14 +24,8 @@
   },
   "cloudflare": {
     "bindings": {
-      "INGEST_TOKEN": {
-        "description": "Secret path segment of the ingest URL. Generate it with `openssl rand -hex 32`."
-      },
       "READ_TOKEN": {
-        "description": "Bearer token for the inspector and `/api/*`. Generate a different value with `openssl rand -hex 32`."
-      },
-      "SIGNING_SECRETS": {
-        "description": "The `whsec_...` secrets of your sender, separated by commas. The first is active, the others are retiring."
+        "description": "Password of the inspector and `/api/*`. Generate it with `openssl rand -hex 32`."
       }
     }
   },

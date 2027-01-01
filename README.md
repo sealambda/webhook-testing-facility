@@ -53,8 +53,7 @@ not need a Cloudflare account.
 git clone https://github.com/sealambda/webhook-testing-facility.git
 cd webhook-testing-facility
 pnpm install
-printf 'INGEST_TOKEN=%s\nREAD_TOKEN=%s\nSIGNING_SECRETS=whsec_%s\n' \
-  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -base64 32)" > .dev.vars
+printf 'READ_TOKEN=%s\n' "$(openssl rand -hex 32)" > .dev.vars
 pnpm run dev
 ```
 
@@ -68,27 +67,21 @@ The inspector, at <http://localhost:5173>, asks for the `READ_TOKEN` of
 
 ## Deploy
 
-### 1. Generate the secrets
+### 1. Generate the read token
 
-Keep this shell open for the next steps, and save the values in your password
-manager. Cloudflare does not show a secret again.
+`READ_TOKEN` is the password of the inspector and the API. Keep this shell open
+for the next steps, and save the value in your password manager. Cloudflare does
+not show a secret again.
 
 ```bash
-INGEST_TOKEN="$(openssl rand -hex 32)"
 READ_TOKEN="$(openssl rand -hex 32)"
-SECRET="whsec_$(openssl rand -base64 32)" # or the signing secret of your sender
-
-printf '%s\n' "INGEST_TOKEN=$INGEST_TOKEN" "READ_TOKEN=$READ_TOKEN" "SIGNING_SECRETS=$SECRET"
+echo "$READ_TOKEN"
 ```
-
-- `INGEST_TOKEN` is part of the URL that your sender calls.
-- `READ_TOKEN` opens the inspector and the API.
-- `SIGNING_SECRETS` holds the keys that WTF verifies with.
 
 ### 2. Deploy the Worker
 
 **With the button.** Cloudflare copies this repository to your GitHub or GitLab
-account, asks for the three values and deploys.
+account, asks for the value and deploys.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sealambda/webhook-testing-facility)
 
@@ -100,20 +93,30 @@ pnpm install
 pnpm exec wrangler login
 pnpm run deploy
 
-printf %s "$INGEST_TOKEN" | pnpm exec wrangler secret put INGEST_TOKEN
 printf %s "$READ_TOKEN" | pnpm exec wrangler secret put READ_TOKEN
-printf %s "$SECRET" | pnpm exec wrangler secret put SIGNING_SECRETS
 ```
 
-Until `INGEST_TOKEN` and `READ_TOKEN` are set, the Worker refuses every webhook
-and every read.
+### 3. Connect your sender
 
-### 3. Send a test webhook
+Open the address that the deployment printed, and enter the `READ_TOKEN`.
 
-Set `WTF_URL` to the address that the deployment printed.
+1. Select **Create ingest URL**, and register that URL as the webhook URL of
+   your sender.
+2. Under **Details**, select **Edit keys**. Add the signing secret of your
+   sender, or generate one and give it to your sender.
+
+To rotate a key, set the old one to `retiring` and add the new one as `active`.
+Under **Details** you can also replace the ingest URL, and create a bin with its
+own URL and keys for each sender.
+
+### 4. Send a test webhook
+
+Copy the ingest URL from **Details**. `SECRET` is a signing secret that you
+added there.
 
 ```bash
-WTF_URL="https://<your-worker>.workers.dev"
+INGEST_URL="https://<your-worker>.workers.dev/in/<token>"
+SECRET="whsec_..."
 WEBHOOK_ID="msg_test_001"
 TS="$(date +%s)"
 BODY='{"type":"invoice.paid","amount":4200}'
@@ -122,7 +125,7 @@ BODY='{"type":"invoice.paid","amount":4200}'
 KEY="$(printf %s "${SECRET#whsec_}" | openssl base64 -d -A | od -An -vtx1 | tr -d ' \n')"
 SIG="$(printf '%s.%s.%s' "$WEBHOOK_ID" "$TS" "$BODY" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$KEY" -binary | openssl base64 -A)"
 
-curl -i -X POST "$WTF_URL/in/$INGEST_TOKEN" \
+curl -i -X POST "$INGEST_URL" \
   -H "Content-Type: application/json" \
   -H "webhook-id: $WEBHOOK_ID" \
   -H "webhook-timestamp: $TS" \
@@ -130,19 +133,12 @@ curl -i -X POST "$WTF_URL/in/$INGEST_TOKEN" \
   --data-raw "$BODY"
 ```
 
-The answer contains `"verdict":"VALID"`. Open `WTF_URL` in a browser and enter
-the `READ_TOKEN` to see the event, or read it with the API:
+The answer contains `"verdict":"VALID"`. The inspector shows the event, and the
+API returns it:
 
 ```bash
-curl -sS "$WTF_URL/api/events" -H "Authorization: Bearer $READ_TOKEN"
+curl -sS "${INGEST_URL%/in/*}/api/events" -H "Authorization: Bearer $READ_TOKEN"
 ```
-
-### 4. Connect your sender
-
-Register `https://<your-worker>.workers.dev/in/<INGEST_TOKEN>` as the webhook
-URL of your sender. If the sender creates the signing secret, store it with
-`pnpm exec wrangler secret put SIGNING_SECRETS`, or in the settings of the
-Worker in the Cloudflare dashboard.
 
 ## Limits
 
@@ -152,8 +148,10 @@ Worker in the Cloudflare dashboard.
   refuses it after 5 minutes.
 - It verifies symmetric `v1` signatures (HMAC-SHA256). It reports asymmetric
   `v1a` and `v2a` signatures, and skips them.
-- It stores bodies and headers without encryption of its own. Anyone with the
-  `READ_TOKEN` or access to your Cloudflare account can read them.
+- It stores bodies, headers and the signing secrets that you enter without
+  encryption of its own. Use test secrets. Anyone with the `READ_TOKEN` can read
+  the bodies and headers, and anyone with access to the storage in your
+  Cloudflare account can read all of it.
 - The body is exact, but the headers are not. The Workers runtime gives them in
   lowercase and sorted, and joins a repeated header with commas.
 

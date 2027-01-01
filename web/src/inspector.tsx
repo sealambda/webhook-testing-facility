@@ -8,17 +8,19 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { cn } from 'cn'
-import { type SubmitEvent, useEffect, useRef, useState } from 'react'
+import { type ReactNode, type SubmitEvent, useEffect, useRef, useState } from 'react'
 import {
   ALLOWED_CHAOS_STATUSES,
   type AllowedChaosStatus,
   type EventSummary,
   type FacilityConfig,
+  type FacilityConfigResponse,
   type ListEventsResponse,
 } from '../../src/api.ts'
 import { clearEvents, fetchAuthStatus, patchConfig, setStoredToken } from './api.ts'
 import { AppHeader } from './app-header.tsx'
 import { useAppState } from './app-state.tsx'
+import { BinDetails, CreateIngestUrl } from './bin-details.tsx'
 import { Alert, AlertAction, AlertDescription, AlertTitle } from './components/ui/alert.tsx'
 import {
   AlertDialog,
@@ -63,7 +65,6 @@ import {
 } from './queries.ts'
 import {
   CodeBlock,
-  CopyButton,
   DIAGNOSTIC_TITLES,
   ErrorBanner,
   StatusBanner,
@@ -393,92 +394,7 @@ function Facility({ bin, token }: { bin: string; token: string }) {
         ))}
       </NativeSelect>
 
-      <Popover>
-        <PopoverTrigger render={<Button variant="outline" size="sm" />}>
-          Details
-          <IconChevronDown data-icon="inline-end" />
-        </PopoverTrigger>
-        <PopoverContent align="end" className="w-80">
-          <PopoverTitle className="sr-only">Bin details</PopoverTitle>
-          {cfg && (
-            <>
-              <div className="flex flex-col gap-1">
-                <div className="text-[11px] font-medium text-muted-foreground">
-                  Configured Signing Keys
-                </div>
-                {cfg.configured_keys.length === 0 ? (
-                  <p className="text-muted-foreground">No signing keys configured.</p>
-                ) : (
-                  <ul className="flex flex-col gap-1">
-                    {cfg.configured_keys.map((key, index) => (
-                      // biome-ignore lint/suspicious/noArrayIndexKey: two keys can share an id
-                      <li key={index} className="flex items-center justify-between gap-2">
-                        <code className="truncate font-mono">{key.id}</code>
-                        <ToneBadge tone={key.status === 'active' ? 'ok' : 'neutral'}>
-                          {key.status}
-                        </ToneBadge>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-
-              <div className="flex flex-col gap-1 border-t pt-2.5 text-muted-foreground">
-                <div className="flex justify-between">
-                  <span>Ring buffer</span>
-                  <span className="font-mono text-foreground tabular-nums">{cfg.max_events}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>TTL retention</span>
-                  <span className="font-mono text-foreground tabular-nums">
-                    {`${cfg.retention_days}d`}
-                  </span>
-                </div>
-              </div>
-            </>
-          )}
-
-          <div className="flex flex-col gap-1 border-t pt-2.5">
-            <div className="text-[11px] font-medium text-muted-foreground">Ingest endpoint</div>
-            <div className="flex items-center gap-1.5 rounded-md border bg-background px-2 py-1">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px]">
-                {ingestEndpointUrl(window.location.origin, bin)}
-              </code>
-              <CopyButton
-                label="Copy ingest URL"
-                text={() => ingestEndpointUrl(window.location.origin, bin)}
-                iconOnly
-                variant="ghost"
-              />
-            </div>
-          </div>
-
-          <form
-            className="flex flex-col gap-1 border-t pt-2.5"
-            onSubmit={(ev) => {
-              ev.preventDefault()
-              openBin(String(new FormData(ev.currentTarget).get('bin')).trim() || 'default')
-            }}
-          >
-            <Label htmlFor="other-bin" className="text-[11px] text-muted-foreground">
-              Open a bin that is not in the list yet
-            </Label>
-            <div className="flex gap-1.5">
-              <Input
-                id="other-bin"
-                name="bin"
-                placeholder="bin-id"
-                className="font-mono"
-                autoComplete="off"
-                autoCapitalize="none"
-              />
-              <Button type="submit" variant="outline">
-                Open
-              </Button>
-            </div>
-          </form>
-        </PopoverContent>
-      </Popover>
+      <BinDetails bin={bin} token={token} config={cfg} onOpen={openBin} />
 
       <Popover open={chaosOpen} onOpenChange={setChaosOpen}>
         <PopoverTrigger
@@ -766,7 +682,12 @@ function Facility({ bin, token }: { bin: string; token: string }) {
               </div>
             )}
             {events.data && (
-              <EventFeed bin={bin} list={events.data} grouped={groupByRetry} nowMs={nowMs} />
+              <EventFeed
+                list={events.data}
+                grouped={groupByRetry}
+                nowMs={nowMs}
+                starter={cfg && <Starter bin={bin} token={token} config={cfg} />}
+              />
             )}
           </div>
 
@@ -847,14 +768,34 @@ function EventRow({ ev, nowMs }: { ev: EventSummary; nowMs: number }) {
   )
 }
 
+/** What an empty bin shows. */
+function Starter(props: { bin: string; token: string; config: FacilityConfigResponse }) {
+  const { bin, token, config } = props
+  if (config.ingest_token === null) {
+    return (
+      <>
+        <EmptyDescription>Create the URL that your sender calls.</EmptyDescription>
+        <CreateIngestUrl bin={bin} token={token} />
+      </>
+    )
+  }
+  const url = ingestEndpointUrl(window.location.origin, bin, config.ingest_token)
+  return (
+    <>
+      <EmptyDescription>Send a Standard Webhooks POST request to this bin:</EmptyDescription>
+      <CodeBlock copyLabel="Copy test curl">{buildStarterCurl(url)}</CodeBlock>
+    </>
+  )
+}
+
 function EventFeed(props: {
-  bin: string
   list: ListEventsResponse
   grouped: boolean
   /** The time of the last refresh or tick. Passing it makes relative times advance. */
   nowMs: number
+  starter: ReactNode
 }) {
-  const { bin, list, grouped, nowMs } = props
+  const { list, grouped, nowMs, starter } = props
   const row = (ev: EventSummary) => <EventRow key={ev.event_id} ev={ev} nowMs={nowMs} />
   const { verdict, webhook_id } = useSearch({ from: '/' })
 
@@ -876,14 +817,12 @@ function EventFeed(props: {
   }
 
   if (list.events.length === 0) {
-    const starter = buildStarterCurl(window.location.origin, bin)
     return (
       <Empty className="items-stretch p-5 text-left">
         <EmptyHeader className="items-start text-left">
           <EmptyTitle>No webhook events captured yet.</EmptyTitle>
-          <EmptyDescription>Send a Standard Webhooks POST request to this bin:</EmptyDescription>
         </EmptyHeader>
-        <CodeBlock copyLabel="Copy test curl">{starter}</CodeBlock>
+        {starter}
         <Link
           to="/playground"
           search={(prev: InspectorSearch) => prev}

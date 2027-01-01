@@ -11,7 +11,7 @@ export const MAX_EVENTS_LIMIT = 10_000
 export const MAX_RETENTION_DAYS = 90
 
 const BIN_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
-const VALID_KEY_STATUSES = new Set<KeyStatus>(['active', 'retiring', 'staged'])
+export const VALID_KEY_STATUSES = new Set<KeyStatus>(['active', 'retiring', 'staged'])
 
 type Env = Cloudflare.Env
 
@@ -27,6 +27,9 @@ export interface FacilityCredentials {
   readToken: string
   keys: LocalKey[]
 }
+
+/** What the inspector saved for a bin. Each value wins over the secret of the Worker. */
+export type SavedCredentials = Partial<Pick<FacilityCredentials, 'ingestToken' | 'keys'>>
 
 export function isValidBinId(binId: string): boolean {
   return BIN_ID_RE.test(binId)

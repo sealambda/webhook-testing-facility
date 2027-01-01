@@ -15,14 +15,19 @@ import {
   MAX_EVENTS_LIMIT,
   MAX_RESPONSE_DELAY_MS,
   MAX_RETENTION_DAYS,
+  type SavedCredentials,
+  VALID_KEY_STATUSES,
 } from './config.ts'
-import { decodeUtf8, encodeBase64 } from './verify/base64.ts'
+import { decodeBase64Strict, decodeUtf8, encodeBase64 } from './verify/base64.ts'
 import { findCause } from './verify/cause.ts'
 import { evaluateSkew } from './verify/engine.ts'
-import type { Verdict, VerificationResult } from './verify/types.ts'
+import type { KeyStatus, LocalKey, Verdict, VerificationResult } from './verify/types.ts'
 
 const MS_PER_DAY = 86_400_000
 const BIN_KEY_PREFIX = 'bin:'
+const CREDENTIALS_KEY_PREFIX = 'credentials:'
+const MAX_KEYS = 10
+const MAX_KEY_ID_LENGTH = 64
 // shortcut: bins beyond this are not listed, page the list when somebody has more.
 const MAX_LISTED_BINS = 200
 const ALLOWED_CHAOS_SET = new Set<number>(ALLOWED_CHAOS_STATUSES)
@@ -207,6 +212,41 @@ export function validateConfigPatch(raw: unknown): {
   return out
 }
 
+/**
+ * Checks a whole new list of keys. A key without a `secret` keeps the one that `current` has for its
+ * id, unless two keys share the id. No message contains a secret.
+ */
+export function validateKeys(raw: unknown, current: readonly LocalKey[]): LocalKey[] {
+  if (!Array.isArray(raw) || raw.length > MAX_KEYS) {
+    throw new ConfigValidationError(`Keys must be a JSON array with at most ${MAX_KEYS} keys.`)
+  }
+  const ids = new Set<string>()
+  return raw.map((item: unknown) => {
+    const entry = (item ?? {}) as { id?: unknown; status?: unknown; secret?: unknown }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+    if (id.length === 0 || id.length > MAX_KEY_ID_LENGTH || ids.has(id)) {
+      throw new ConfigValidationError(
+        `Each key needs its own id of 1 to ${MAX_KEY_ID_LENGTH} characters.`,
+      )
+    }
+    ids.add(id)
+    if (!VALID_KEY_STATUSES.has(entry.status as KeyStatus)) {
+      throw new ConfigValidationError(
+        `The status of key "${id}" must be one of: ${[...VALID_KEY_STATUSES].join(', ')}.`,
+      )
+    }
+    const saved = current.filter((key) => key.id === id)
+    const secret = entry.secret ?? (saved.length === 1 ? saved[0]?.secret : undefined)
+    const trimmed = typeof secret === 'string' ? secret.trim() : ''
+    if (!trimmed.startsWith('whsec_') || !decodeBase64Strict(trimmed.slice(6))?.length) {
+      throw new ConfigValidationError(
+        `The secret of key "${id}" must be "whsec_" followed by standard Base64.`,
+      )
+    }
+    return { id, status: entry.status as KeyStatus, secret: trimmed }
+  })
+}
+
 function buildRetryChainSummary(
   webhookId: string,
   rowsAsc: readonly RetryRow[],
@@ -383,7 +423,8 @@ export class FacilityDO extends DurableObject {
     await this.ctx.storage.setAlarm(nextRun)
   }
 
-  /** Only the registry object of src/index.ts uses this and `listBins`. */
+  // Only the registry object of src/index.ts uses the methods from here to `saveCredentials`.
+
   async registerBin(binId: string): Promise<void> {
     await this.ctx.storage.put(BIN_KEY_PREFIX + binId, true)
   }
@@ -391,6 +432,24 @@ export class FacilityDO extends DurableObject {
   async listBins(): Promise<string[]> {
     const bins = await this.ctx.storage.list({ prefix: BIN_KEY_PREFIX, limit: MAX_LISTED_BINS })
     return [...bins.keys()].map((key) => key.slice(BIN_KEY_PREFIX.length))
+  }
+
+  /** A bin that exists keeps its ingest token, or its sender would get 401. */
+  async createBin(binId: string, ingestToken: string): Promise<void> {
+    if (await this.ctx.storage.get(BIN_KEY_PREFIX + binId)) return
+    await this.saveCredentials(binId, { ingestToken })
+  }
+
+  async getCredentials(binId: string): Promise<SavedCredentials> {
+    return (await this.ctx.storage.get<SavedCredentials>(CREDENTIALS_KEY_PREFIX + binId)) ?? {}
+  }
+
+  async saveCredentials(binId: string, patch: SavedCredentials): Promise<void> {
+    const saved = await this.getCredentials(binId)
+    await this.ctx.storage.put({
+      [BIN_KEY_PREFIX + binId]: true,
+      [CREDENTIALS_KEY_PREFIX + binId]: { ...saved, ...patch },
+    })
   }
 
   async ingestEvent(input: IngestEventInput): Promise<IngestEventResult> {

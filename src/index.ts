@@ -16,8 +16,13 @@ import {
   listConfiguredBins,
   resolveFacilityCredentials,
 } from './config.ts'
-import { generateEventId, timingSafeEqualString } from './crypto-utils.ts'
-import { ConfigValidationError, FacilityDO, validateConfigPatch } from './facility-do.ts'
+import { generateEventId, generateIngestToken, timingSafeEqualString } from './crypto-utils.ts'
+import {
+  ConfigValidationError,
+  FacilityDO,
+  validateConfigPatch,
+  validateKeys,
+} from './facility-do.ts'
 import { concatBytes } from './verify/base64.ts'
 import { verifyWebhook } from './verify/engine.ts'
 import type { Verdict } from './verify/types.ts'
@@ -66,26 +71,36 @@ function getFacilityStub(c: Context<AppEnv>): DurableObjectStub<FacilityDO> {
 }
 
 /**
- * The Durable Object that remembers which bins exist, because a Worker cannot list its objects.
+ * The Durable Object that remembers which bins exist, because a Worker cannot list its objects, and
+ * their saved credentials. Those are not in the object of the bin, because an ingest URL with a
+ * wrong token would then create a database for every bin ID that a stranger tries.
  * No bin ID can contain a colon, so this name never collides with a facility.
  */
 const REGISTRY_ID = ':registry'
 
-/** The bins that this isolate has registered, so only the first webhook of a bin costs a request. */
+function getRegistryStub(env: Cloudflare.Env): DurableObjectStub<FacilityDO> {
+  return env.FACILITY_DO.getByName(REGISTRY_ID)
+}
+
+/** The bins that this isolate has registered, so only the first webhook of a bin writes them. */
 const registeredBins = new Set<string>()
 
 async function registerBin(env: Cloudflare.Env, binId: string): Promise<void> {
   if (binId === DEFAULT_BIN_ID || registeredBins.has(binId)) return
-  await env.FACILITY_DO.getByName(REGISTRY_ID).registerBin(binId)
+  await getRegistryStub(env).registerBin(binId)
   registeredBins.add(binId)
 }
 
-function withKeyMetadata(
+function withCredentials(
   config: FacilityConfig,
   creds: FacilityCredentials,
 ): FacilityConfigResponse {
-  // Only the id and the status of a key, never its `whsec_` secret.
-  return { ...config, configured_keys: creds.keys.map(({ id, status }) => ({ id, status })) }
+  return {
+    ...config,
+    ingest_token: creds.ingestToken || null,
+    // Only the id and the status of a key, never its `whsec_` secret.
+    configured_keys: creds.keys.map(({ id, status }) => ({ id, status })),
+  }
 }
 
 async function readAuthMethod(
@@ -123,6 +138,16 @@ const requireReadToken = createMiddleware<AppEnv>(async (c, next) => {
   return next()
 })
 
+/**
+ * Not part of `resolveFacility`, because only the routes that need the ingest token or the keys
+ * should pay for the request. Not cached, so that a replaced token stops at once.
+ */
+const loadSavedCredentials = createMiddleware<AppEnv>(async (c, next) => {
+  const { creds } = c.var
+  c.set('creds', { ...creds, ...(await getRegistryStub(c.env).getCredentials(creds.binId)) })
+  return next()
+})
+
 async function readBodyWithCap(request: Request, maxBytes: number): Promise<Uint8Array | null> {
   if (Number(request.headers.get('Content-Length')) > maxBytes) return null
   if (!request.body) return new Uint8Array(0)
@@ -150,7 +175,7 @@ async function ingest(c: Context<AppEnv>): Promise<Response> {
     return errorResponse(
       503,
       'INGEST_TOKEN_NOT_CONFIGURED',
-      'INGEST_TOKEN secret is not configured on this facility.',
+      'This facility has no ingest token. Create its ingest URL in the inspector.',
     )
   }
   if (!(await timingSafeEqualString(c.req.param('ingestToken') ?? '', ingestToken))) {
@@ -268,13 +293,15 @@ facilityApi.get('/events/:eventId', resolveFacility, requireReadToken, async (c)
     : errorResponse(404, 'EVENT_NOT_FOUND', `Event "${eventId}" was not found.`)
 })
 
-facilityApi.get('/config', resolveFacility, requireReadToken, async (c) => {
+async function configResponse(c: Context<AppEnv>): Promise<Response> {
   const { creds } = c.var
-  return jsonResponse(withKeyMetadata(await getFacilityStub(c).getConfig(creds.binId), creds))
-})
+  return jsonResponse(withCredentials(await getFacilityStub(c).getConfig(creds.binId), creds))
+}
 
-facilityApi.patch('/config', resolveFacility, requireReadToken, async (c) => {
-  const { creds } = c.var
+async function changeWithJson(
+  c: Context<AppEnv>,
+  change: (body: unknown) => Promise<Response>,
+): Promise<Response> {
   let body: unknown
   try {
     body = await c.req.json()
@@ -282,16 +309,51 @@ facilityApi.patch('/config', resolveFacility, requireReadToken, async (c) => {
     return errorResponse(400, 'INVALID_JSON', 'Request body must be valid JSON.')
   }
   try {
-    const patch = validateConfigPatch(body)
-    const updated = await getFacilityStub(c).updateConfig(patch, creds.binId)
-    return jsonResponse(withKeyMetadata(updated, creds))
+    return await change(body)
   } catch (err) {
     if (err instanceof ConfigValidationError) {
       return errorResponse(400, 'INVALID_CONFIG', err.message)
     }
     throw err
   }
-})
+}
+
+facilityApi.get('/config', resolveFacility, requireReadToken, loadSavedCredentials, configResponse)
+
+facilityApi.patch('/config', resolveFacility, requireReadToken, loadSavedCredentials, (c) =>
+  changeWithJson(c, async (body) => {
+    const { creds } = c.var
+    const patch = validateConfigPatch(body)
+    const updated = await getFacilityStub(c).updateConfig(patch, creds.binId)
+    return jsonResponse(withCredentials(updated, creds))
+  }),
+)
+
+// The writes below are PUT and never POST: behind Cloudflare Access, a browser sends a POST from
+// another site with the cookie of the user, and asks for permission only before a PUT.
+facilityApi.put('/keys', resolveFacility, requireReadToken, loadSavedCredentials, (c) =>
+  changeWithJson(c, async (body) => {
+    const { creds } = c.var
+    const keys = validateKeys(body, creds.keys)
+    await getRegistryStub(c.env).saveCredentials(creds.binId, { keys })
+    c.set('creds', { ...creds, keys })
+    return configResponse(c)
+  }),
+)
+
+facilityApi.put(
+  '/ingest-token',
+  resolveFacility,
+  requireReadToken,
+  async (c, next) => {
+    await getRegistryStub(c.env).saveCredentials(c.var.creds.binId, {
+      ingestToken: generateIngestToken(),
+    })
+    return next()
+  },
+  loadSavedCredentials,
+  configResponse,
+)
 
 const app = new Hono<AppEnv>()
 
@@ -313,8 +375,8 @@ app.onError((err) => {
 })
 
 app.get('/health', () => jsonResponse({ status: 'ok', service: 'webhook-testing-facility' }))
-app.post('/in/:ingestToken', resolveFacility, ingest)
-app.post('/in/:binId/:ingestToken', resolveFacility, ingest)
+app.post('/in/:ingestToken', resolveFacility, loadSavedCredentials, ingest)
+app.post('/in/:binId/:ingestToken', resolveFacility, loadSavedCredentials, ingest)
 app.get('/api/facilities', async (c) => {
   const canRead = async (binId: string) =>
     (await readAuthMethod(c, resolveFacilityCredentials(c.env, binId))) !== 'none'
@@ -327,12 +389,26 @@ app.get('/api/facilities', async (c) => {
   // All other bins share one token. The registry ID is never configured, so it stands for them.
   const canReadShared = await canRead(REGISTRY_ID)
   if (canReadShared) {
-    const registered = await c.env.FACILITY_DO.getByName(REGISTRY_ID).listBins()
+    const registered = await getRegistryStub(c.env).listBins()
     bins.push(...registered.filter((binId) => !configured.has(binId)))
   }
   if (!canReadShared && bins.length === 0) return unauthorized()
   return jsonResponse({ bins } satisfies FacilitiesResponse)
 })
+app.put(
+  '/api/facilities/:binId',
+  resolveFacility,
+  requireReadToken,
+  async (c, next) => {
+    const { binId } = c.var.creds
+    if (binId !== DEFAULT_BIN_ID && !listConfiguredBins(c.env).includes(binId)) {
+      await getRegistryStub(c.env).createBin(binId, generateIngestToken())
+    }
+    return next()
+  },
+  loadSavedCredentials,
+  configResponse,
+)
 app.route('/api/facilities/:binId', facilityApi)
 app.route('/api', facilityApi)
 

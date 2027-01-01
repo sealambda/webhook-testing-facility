@@ -127,7 +127,6 @@ describe('list of facilities', () => {
 describe('routing errors', () => {
   it.each([
     ['GET', '/api/unknown'],
-    ['GET', '/api/facilities/some-bin'],
     ['GET', '/api/facilities/some-bin/unknown'],
     ['POST', '/in/'],
     ['POST', '/in/a/b/c'],
@@ -141,6 +140,8 @@ describe('routing errors', () => {
     ['DELETE', '/api/events/evt_1'],
     ['DELETE', '/api/config'],
     ['PUT', '/api/facilities/some-bin/config'],
+    ['GET', '/api/facilities/some-bin'],
+    ['POST', '/api/ingest-token'],
   ])('%s %s is a 405', async (method, path) => {
     await expectError(await send(method, path, TEST_READ_TOKEN), 405, 'METHOD_NOT_ALLOWED')
   })
@@ -157,6 +158,8 @@ describe('routing errors', () => {
     ['GET', '/api/events?sig_status=MAYBE', undefined, 'INVALID_QUERY'],
     ['PATCH', '/api/config', '{', 'INVALID_JSON'],
     ['PATCH', '/api/config', '{"max_events":0}', 'INVALID_CONFIG'],
+    ['PUT', '/api/keys', '{', 'INVALID_JSON'],
+    ['PUT', '/api/facilities/bad!bin', undefined, 'INVALID_BIN_ID'],
     ['GET', '/api/facilities/bad!bin/auth/status', undefined, 'INVALID_BIN_ID'],
   ])('%s %s with body %s is a 400', async (method, path, body, error) => {
     await expectError(await send(method, path, TEST_READ_TOKEN, body), 400, error)

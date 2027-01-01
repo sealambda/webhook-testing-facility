@@ -13,32 +13,40 @@ follows. Only the latest commit of `main` receives security fixes.
 
 ## Run a facility safely
 
-- **Use long random tokens.** Generate each one with `openssl rand -hex 32`, and
-  use different values for `INGEST_TOKEN` and `READ_TOKEN`.
-- **Treat the ingest URL as a secret.** It contains the `INGEST_TOKEN`. Whoever
+- **Use a long random `READ_TOKEN`.** Generate it with `openssl rand -hex 32`.
+  If you also set `INGEST_TOKEN`, use a different value.
+- **Treat the ingest URL as a secret.** It contains the ingest token. Whoever
   has it can store events, but cannot read them.
-- **Treat the `READ_TOKEN` as access to every payload.** Bodies and headers are
-  stored without encryption by WTF, and the API returns them. This includes any
-  credential that a sender puts in a header.
+- **Treat the `READ_TOKEN` as full control of a facility.** Bodies and headers
+  are stored without encryption by WTF, and the API returns them. This includes
+  any credential that a sender puts in a header. The token also shows and
+  replaces the ingest URL, and changes the signing keys, but cannot read a
+  signing secret.
+- **Use test signing secrets.** A secret that you enter in the inspector is
+  stored in a Durable Object, without encryption by WTF. Whoever can read the
+  storage in your Cloudflare account can read it. A Worker secret, such as
+  `SIGNING_SECRETS`, cannot be read back.
 - **Separate teams with `FACILITIES_JSON`.** Facilities that it does not list
-  all share the same tokens. See
+  all share the same read token. See
   [Facilities](docs/reference/configuration.md#facilities).
 - **Leave `ALLOW_CF_ACCESS_AUTH` off unless Cloudflare Access covers every
   hostname of the Worker.** The Worker trusts the header
   `Cf-Access-Authenticated-User-Email` and does not verify the Access JWT. On a
-  hostname without Access, such as `*.workers.dev`, anyone can send that header
-  and read every event.
-- **Remember that deleted events remain recoverable.** Cloudflare keeps up to 30
-  days of recovery history for a SQLite Durable Object, so avoid live production
-  payloads that must be erasable.
+  hostname without Access, such as `*.workers.dev`, anyone can send that header,
+  read every event, and change the ingest URL and the keys.
+- **Remember that deleted data remains recoverable.** Cloudflare keeps up to 30
+  days of recovery history for a SQLite Durable Object. It holds deleted events
+  and removed signing secrets, so avoid live production payloads that must be
+  erasable.
 
 ## Security invariants
 
 A change that breaks one of these is a vulnerability:
 
-1. **No secret leaves the Worker.** The code in `src/` logs nothing, and
-   `wrangler.jsonc` keeps Workers Logs off. No response contains a signing
-   secret.
+1. **No signing secret and no read token leaves the Worker.** The code in `src/`
+   logs nothing, and `wrangler.jsonc` keeps Workers Logs off. No response
+   contains either of them. The ingest token is only in an answer to a request
+   that may read the facility.
 2. **The body is verified as received.** It is read once as bytes, and never
    parsed and serialized again before the check.
 3. **Comparisons take constant time.** Tokens are compared with

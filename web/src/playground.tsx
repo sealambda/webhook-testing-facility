@@ -1,4 +1,4 @@
-import { IconEye, IconEyeOff, IconPlus, IconTrash } from '@tabler/icons-react'
+import { IconPlus } from '@tabler/icons-react'
 import { useEffect, useState } from 'react'
 import type { KeyStatus } from '../../src/verify/types.ts'
 import { AppHeader } from './app-header.tsx'
@@ -6,19 +6,13 @@ import { useAppState } from './app-state.tsx'
 import { Button } from './components/ui/button.tsx'
 import { Empty, EmptyDescription } from './components/ui/empty.tsx'
 import { Input } from './components/ui/input.tsx'
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupInput,
-} from './components/ui/input-group.tsx'
 import { Label } from './components/ui/label.tsx'
 import { NativeSelect, NativeSelectOption } from './components/ui/native-select.tsx'
 import { Textarea } from './components/ui/textarea.tsx'
 import { findIgnoredHeaderLines } from './format.ts'
+import { KeyRow, nextKeyId } from './key-row.tsx'
 import {
   type Diagnosis,
-  type DraftKey,
   diagnose,
   draftKey,
   loadPreset,
@@ -35,72 +29,6 @@ import {
   VerificationReport,
   verdictSummary,
 } from './report.tsx'
-
-function nextKeyId(keys: readonly DraftKey[]): string {
-  const used = new Set(keys.map((key) => key.id))
-  let n = 1
-  while (used.has(`key-${n}`)) n += 1
-  return `key-${n}`
-}
-
-function KeyRow(props: {
-  row: DraftKey
-  onChange: (patch: Partial<DraftKey>) => void
-  onRemove: () => void
-}) {
-  const { row, onChange, onRemove } = props
-  const [revealed, setRevealed] = useState(false)
-  return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      <Input
-        className="w-28 font-mono"
-        aria-label="Key ID"
-        placeholder="key-id"
-        autoCapitalize="none"
-        value={row.id}
-        onChange={(ev) => onChange({ id: ev.target.value })}
-      />
-      <NativeSelect
-        aria-label="Key status"
-        value={row.status}
-        onChange={(ev) => onChange({ status: ev.target.value as KeyStatus })}
-      >
-        <NativeSelectOption>active</NativeSelectOption>
-        <NativeSelectOption>retiring</NativeSelectOption>
-        <NativeSelectOption>staged</NativeSelectOption>
-      </NativeSelect>
-      <InputGroup className="w-auto min-w-44 flex-1">
-        <InputGroupInput
-          type={revealed ? 'text' : 'password'}
-          className="font-mono"
-          aria-label="Signing secret"
-          placeholder="whsec_..."
-          value={row.secret}
-          onChange={(ev) => onChange({ secret: ev.target.value })}
-        />
-        <InputGroupAddon align="inline-end">
-          <InputGroupButton
-            size="icon-xs"
-            aria-label={revealed ? 'Hide secret' : 'Show secret'}
-            onClick={() => setRevealed((prev) => !prev)}
-          >
-            {revealed ? <IconEyeOff /> : <IconEye />}
-          </InputGroupButton>
-        </InputGroupAddon>
-      </InputGroup>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        className="text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-        aria-label="Remove key"
-        onClick={onRemove}
-      >
-        <IconTrash />
-      </Button>
-    </div>
-  )
-}
 
 export function PlaygroundPage() {
   const [{ draft }, patchState] = useAppState()

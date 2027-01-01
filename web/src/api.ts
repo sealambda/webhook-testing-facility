@@ -4,6 +4,7 @@ import type {
   FacilitiesResponse,
   FacilityConfig,
   FacilityConfigResponse,
+  KeyUpdate,
   ListEventsResponse,
 } from '../../src/api.ts'
 
@@ -74,6 +75,30 @@ export function patchConfig(
   return apiFetch<FacilityConfigResponse>(`${apiPrefix(binId)}/config`, token, {
     method: 'PATCH',
     body: JSON.stringify(patch),
+  })
+}
+
+/** Creates the bin, or changes nothing if it exists. */
+export function createBin(binId: string, token: string): Promise<FacilityConfigResponse> {
+  return apiFetch<FacilityConfigResponse>(`/api/facilities/${encodeURIComponent(binId)}`, token, {
+    method: 'PUT',
+  })
+}
+
+export function replaceIngestToken(binId: string, token: string): Promise<FacilityConfigResponse> {
+  return apiFetch<FacilityConfigResponse>(`${apiPrefix(binId)}/ingest-token`, token, {
+    method: 'PUT',
+  })
+}
+
+export function putKeys(
+  binId: string,
+  token: string,
+  keys: KeyUpdate[],
+): Promise<FacilityConfigResponse> {
+  return apiFetch<FacilityConfigResponse>(`${apiPrefix(binId)}/keys`, token, {
+    method: 'PUT',
+    body: JSON.stringify(keys),
   })
 }
 

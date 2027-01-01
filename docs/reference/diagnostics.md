@@ -107,7 +107,7 @@ header also has a well-formed `v1` signature.
 
 | Code                       | Severity | Meaning                                                                               |
 | -------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `NO_LOCAL_KEYS_CONFIGURED` | Warning  | `SIGNING_SECRETS` has no key.                                                         |
+| `NO_LOCAL_KEYS_CONFIGURED` | Warning  | The facility has no signing key.                                                      |
 | `NO_USABLE_LOCAL_KEYS`     | Error    | Every key is malformed.                                                               |
 | `INVALID_LOCAL_KEY_FORMAT` | Warning  | A key does not start with `whsec_`, or the rest is not Base64. The verifier skips it. |
 | `RETIRING_KEY_ONLY_MATCH`  | Warning  | Only a retiring key matches. The sender does not sign with the active key yet.        |

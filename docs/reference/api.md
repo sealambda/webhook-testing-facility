@@ -6,17 +6,20 @@ The routes of the Worker. The response types are in
 
 ## Routes
 
-| Method   | Path                   | Authentication | Description                                          |
-| -------- | ---------------------- | -------------- | ---------------------------------------------------- |
-| `POST`   | `/in/:ingestToken`     | Token in path  | [Receive a webhook](#receive-a-webhook)              |
-| `GET`    | `/api/events`          | `READ_TOKEN`   | [List events](#list-events)                          |
-| `GET`    | `/api/events/:eventId` | `READ_TOKEN`   | [Read an event](#read-an-event)                      |
-| `DELETE` | `/api/events`          | `READ_TOKEN`   | Delete every event of the facility                   |
-| `GET`    | `/api/config`          | `READ_TOKEN`   | Read the settings, and the ID and status of each key |
-| `PATCH`  | `/api/config`          | `READ_TOKEN`   | [Change the settings](#change-the-settings)          |
-| `GET`    | `/api/facilities`      | Any read token | [List the facilities](#list-the-facilities)          |
-| `GET`    | `/api/auth/status`     | None           | Say whether the request is authorized                |
-| `GET`    | `/health`              | None           | Say that the Worker runs                             |
+| Method   | Path                     | Authentication | Description                                           |
+| -------- | ------------------------ | -------------- | ----------------------------------------------------- |
+| `POST`   | `/in/:ingestToken`       | Token in path  | [Receive a webhook](#receive-a-webhook)               |
+| `GET`    | `/api/events`            | `READ_TOKEN`   | [List events](#list-events)                           |
+| `GET`    | `/api/events/:eventId`   | `READ_TOKEN`   | [Read an event](#read-an-event)                       |
+| `DELETE` | `/api/events`            | `READ_TOKEN`   | Delete every event of the facility                    |
+| `GET`    | `/api/config`            | `READ_TOKEN`   | [Read the settings](#change-the-settings)             |
+| `PATCH`  | `/api/config`            | `READ_TOKEN`   | [Change the settings](#change-the-settings)           |
+| `PUT`    | `/api/keys`              | `READ_TOKEN`   | [Replace the signing keys](#replace-the-signing-keys) |
+| `PUT`    | `/api/ingest-token`      | `READ_TOKEN`   | [Replace the ingest token](#replace-the-ingest-token) |
+| `GET`    | `/api/facilities`        | Any read token | [List the facilities](#list-the-facilities)           |
+| `PUT`    | `/api/facilities/:binId` | `READ_TOKEN`   | [Create a facility](#create-a-facility)               |
+| `GET`    | `/api/auth/status`       | None           | Say whether the request is authorized                 |
+| `GET`    | `/health`                | None           | Say that the Worker runs                              |
 
 Except for `/api/facilities`, these paths use the facility `default`. For
 [another facility](configuration.md#facilities), use `/in/:binId/:ingestToken`
@@ -82,7 +85,14 @@ verdict best, and `retry`, its place among the attempts with the same
 
 `GET /api/facilities` returns the bin IDs that the token can read, for example
 `{"bins": ["default", "team-a"]}`. The list holds `default`, the facilities of
-`FACILITIES_JSON`, and up to 200 others that have received a webhook.
+`FACILITIES_JSON`, and up to 200 others that somebody created or that have
+received a webhook.
+
+## Create a facility
+
+`PUT /api/facilities/:binId` creates a facility with its own ingest token, and
+returns its [settings](#change-the-settings). If the facility exists, nothing
+changes.
 
 ## Change the settings
 
@@ -90,11 +100,32 @@ verdict best, and `retry`, its place among the attempts with the same
 [facility settings](configuration.md#facility-settings) and returns all of them.
 Unknown names are ignored.
 
+The answer, like that of `GET /api/config`, also has `ingest_token`, which is
+`null` if the facility has none, and `configured_keys`, the ID and the status of
+each signing key. No answer contains a signing secret.
+
 ```bash
 curl -sS -X PATCH "$WTF_URL/api/config" \
   -H "Authorization: Bearer $READ_TOKEN" \
   --data-raw '{"chaos_status":503,"response_delay_ms":1000}'
 ```
+
+## Replace the signing keys
+
+`PUT /api/keys` takes a JSON array with every key that the facility should have,
+10 at most, and returns the settings. A key without a `secret` keeps the one
+that is stored for its `id`. This request rotates a key:
+
+```bash
+curl -sS -X PUT "$WTF_URL/api/keys" \
+  -H "Authorization: Bearer $READ_TOKEN" \
+  --data-raw '[{"id":"old","status":"retiring"},{"id":"new","status":"active","secret":"whsec_..."}]'
+```
+
+## Replace the ingest token
+
+`PUT /api/ingest-token` generates a new ingest token and returns the settings.
+The old token stops working at once. The request has no body.
 
 ## Errors
 
@@ -104,8 +135,8 @@ An error has the form `{"error":"<CODE>","message":"<text>"}`.
 | ------ | ----------------------------- | ----------------------------------------------------------- |
 | 400    | `INVALID_BIN_ID`              | The bin ID has a character or a length that is not allowed. |
 | 400    | `INVALID_QUERY`               | A query parameter is not valid.                             |
-| 400    | `INVALID_JSON`                | The body of `PATCH /api/config` is not JSON.                |
-| 400    | `INVALID_CONFIG`              | A setting is out of range.                                  |
+| 400    | `INVALID_JSON`                | The body of the request is not JSON.                        |
+| 400    | `INVALID_CONFIG`              | A setting is out of range, or a key is not valid.           |
 | 401    | `UNAUTHORIZED`                | The token is missing or wrong.                              |
 | 404    | `EVENT_NOT_FOUND`             | The event does not exist, or the facility deleted it.       |
 | 404    | `NOT_FOUND`                   | The path does not exist.                                    |

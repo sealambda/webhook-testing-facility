@@ -91,7 +91,17 @@ export interface ListEventsResponse {
 }
 
 export interface FacilityConfigResponse extends FacilityConfig {
+  /** Null until somebody creates one. Whoever can read the events may also see it. */
+  ingest_token: string | null
   configured_keys: { id: string; status: KeyStatus }[]
+}
+
+/** One entry of `PUT /api/keys`. */
+export interface KeyUpdate {
+  id: string
+  status: KeyStatus
+  /** Without it, the key with this id keeps its secret, because the API never returns one. */
+  secret?: string
 }
 
 export interface FacilitiesResponse {

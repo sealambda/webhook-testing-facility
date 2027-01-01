@@ -267,11 +267,11 @@ describe('Inspector UI safety & offline Paste & Diagnose', () => {
     expect(findIgnoredHeaderLines('bad line\n\nwebhook-id: msg_1\n:empty-name')).toEqual([1, 4])
     expect(findIgnoredHeaderLines(`-H 'webhook-id: msg_1' \\\n  bad-line`)).toEqual([])
 
-    expect(ingestEndpointUrl('https://wtf.test', 'default')).toBe(
-      'https://wtf.test/in/<INGEST_TOKEN>',
+    expect(ingestEndpointUrl('https://wtf.test', 'default', 'a-b_c')).toBe(
+      'https://wtf.test/in/a-b_c',
     )
-    expect(ingestEndpointUrl('https://wtf.test', 'my bin')).toBe(
-      'https://wtf.test/in/my%20bin/<INGEST_TOKEN>',
+    expect(ingestEndpointUrl('https://wtf.test', 'my bin', 'a/b')).toBe(
+      'https://wtf.test/in/my%20bin/a%2Fb',
     )
   })
 })

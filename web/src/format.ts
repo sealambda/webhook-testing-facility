@@ -158,16 +158,15 @@ export function findIgnoredHeaderLines(text: string): number[] {
   return ignored
 }
 
-export function ingestEndpointUrl(origin: string, bin: string): string {
+export function ingestEndpointUrl(origin: string, bin: string, ingestToken: string): string {
   const path = bin === 'default' ? '' : `${encodeURIComponent(bin)}/`
-  return `${origin}/in/${path}<INGEST_TOKEN>`
+  return `${origin}/in/${path}${encodeURIComponent(ingestToken)}`
 }
 
-export function buildStarterCurl(origin: string, bin: string): string {
-  const url = ingestEndpointUrl(origin, bin)
+export function buildStarterCurl(url: string): string {
   const body = '{"type":"invoice.paid","amount":4200}'
   return [
-    `curl -i -X POST '${url}'`,
+    `curl -i -X POST ${escapeShellSingleQuoted(url)}`,
     `  -H 'Content-Type: application/json'`,
     `  -H 'webhook-id: msg_test_001'`,
     `  -H "webhook-timestamp: $(date +%s)"`,
